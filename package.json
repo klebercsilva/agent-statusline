@@ -1,0 +1,36 @@
+{
+  "name": "agent-statusline",
+  "version": "0.1.0",
+  "description": "Fast, zero-dependency terminal statusline for CLI coding agents (Antigravity CLI, Claude Code, Codex)",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agent-statusline": "./bin/agent-statusline.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "statusline",
+    "cli",
+    "antigravity",
+    "agy",
+    "claude-code",
+    "codex",
+    "agent",
+    "terminal"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/klebercsilva/agent-statusline.git"
+  }
+}
