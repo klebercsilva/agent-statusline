@@ -7,12 +7,15 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import {
+  REFRESH_COOLDOWN_MS,
+  RETRY_COOLDOWN_MS,
   calculateUsageCost,
   clearMemoizedCache,
   getPricingCachePath,
   modelRates,
   readPricingCache,
   refreshPricingCache,
+  shouldRefreshPricingCache,
   stripLiteLLMData,
 } from "../src/pricing.mjs";
 import { ANSI, formatDuration, formatTokens, isSubscriptionSession, renderStatusline } from "../src/statusline.mjs";
@@ -132,6 +135,14 @@ test("getPricingCachePath isolates homeDir and ignores blank XDG_CACHE_HOME", ()
     getPricingCachePath({ env: { XDG_CACHE_HOME: "/tmp/global-xdg" } }),
     "/tmp/global-xdg/agent-statusline/litellm-pricing.json",
   );
+
+  assert.equal(REFRESH_COOLDOWN_MS, 24 * 60 * 60 * 1000);
+  assert.equal(RETRY_COOLDOWN_MS, 5 * 60 * 1000);
+  assert.equal(shouldRefreshPricingCache(null, 1000), true);
+  assert.equal(shouldRefreshPricingCache({ checkedAt: 1000, models: SAMPLE_PRICING_MAP }, 1000 + REFRESH_COOLDOWN_MS - 1), false);
+  assert.equal(shouldRefreshPricingCache({ checkedAt: 1000, models: SAMPLE_PRICING_MAP }, 1000 + REFRESH_COOLDOWN_MS), true);
+  assert.equal(shouldRefreshPricingCache({ checkedAt: 1000, models: {} }, 1000 + RETRY_COOLDOWN_MS - 1), false);
+  assert.equal(shouldRefreshPricingCache({ checkedAt: 1000, models: {} }, 1000 + RETRY_COOLDOWN_MS), true);
 });
 
 test("stripLiteLLMData filters non-chat/batch/ft/zero-cost entries, prefers maker rows, and preserves cache rates", () => {

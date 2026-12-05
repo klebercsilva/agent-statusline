@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { REFRESH_COOLDOWN_MS, readPricingCache, refreshPricingCache } from "../src/pricing.mjs";
+import { readPricingCache, refreshPricingCache, shouldRefreshPricingCache } from "../src/pricing.mjs";
 import { renderStatusline } from "../src/statusline.mjs";
 import { resolveLocalCosts } from "../src/usage.mjs";
 
@@ -62,8 +62,8 @@ async function main() {
     if (!cache) {
       // First use on this machine: populate stripped cache once (fast timeout, silent offline fallback).
       await refreshPricingCache({ timeoutMs: 2500 });
-    } else if (Date.now() - (cache.checkedAt ?? 0) >= REFRESH_COOLDOWN_MS) {
-      // Subsequent starts: non-blocking ETag check in background.
+    } else if (shouldRefreshPricingCache(cache)) {
+      // Subsequent starts: non-blocking ETag check in background (24h TTL, 5m retry if empty).
       spawnBackgroundRefresh();
     }
   }

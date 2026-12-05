@@ -59,7 +59,7 @@ Add to `~/.claude/settings.json`:
 
 ## Pricing Cache
 
-Model rates are fetched automatically from LiteLLM's public `model_prices_and_context_window.json` on first use, stripped down to compact `[in, out, cacheWrite, cacheRead]` tuples for chat models (~30 KB), and cached locally at `~/.cache/agent-statusline/litellm-pricing.json`. Subsequent starts check for upstream changes in the background via HTTP `ETag` (`If-None-Match`) and update `updatedAt` / model rates only when stripped prices differ.
+Model rates are fetched automatically from LiteLLM's public `model_prices_and_context_window.json` on first use, stripped down to compact `[in, out, cacheWrite, cacheRead]` tuples for chat models (~30 KB), and cached locally at `~/.cache/agent-statusline/litellm-pricing.json`. Subsequent starts check for upstream changes in the background once every 24 hours via HTTP `ETag` (`If-None-Match`) and update `updatedAt` / model rates only when stripped prices differ.
 
 - Refresh manually: `agent-statusline --refresh-pricing`
 - Stay strictly offline: `AGENT_STATUSLINE_NO_PRICING_REFRESH=1`

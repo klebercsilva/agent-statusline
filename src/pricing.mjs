@@ -10,7 +10,8 @@ const ONE_MILLION = 1_000_000;
 const ONE_HOUR_CACHE_MULTIPLIER = 1.6;
 const MAX_PER_TOKEN_USD = 1; // Sanity cap against malformed upstream rates.
 const DEFAULT_FETCH_TIMEOUT_MS = 4000;
-export const REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+export const REFRESH_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+export const RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 
 const MAKER_PREFIXES = new Set([
   "anthropic",
@@ -232,6 +233,14 @@ export function readPricingCache(options = {}) {
     // Missing or unreadable cache.
   }
   return null;
+}
+
+/** Return true when the pricing cache is missing or past its refresh/retry cooldown. */
+export function shouldRefreshPricingCache(cache, now = Date.now()) {
+  if (!cache) return true;
+  const hasModels = Boolean(cache.models && Object.keys(cache.models).length > 0);
+  const cooldown = hasModels ? REFRESH_COOLDOWN_MS : RETRY_COOLDOWN_MS;
+  return now - (cache.checkedAt ?? 0) >= cooldown;
 }
 
 /**
