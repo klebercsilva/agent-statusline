@@ -1,5 +1,9 @@
 // Model (cyan) | Ctx (brightBlack) | Total (magenta) | Cost (green) | 5h left (yellow/red) | Weekly left (brightBlue)
 
+import { calculateUsageCost, modelRates } from "./pricing.mjs";
+
+export { modelRates };
+
 export const ANSI = Object.freeze({
   reset: "\x1b[0m",
   red: "\x1b[31m",
@@ -30,17 +34,6 @@ export function formatDuration(seconds) {
   if (days > 0) return `${days}d ${hours}h`;
   if (hours > 0) return `${hours}h ${String(mins).padStart(2, "0")}m`;
   return `${Math.max(1, mins)}m`;
-}
-
-// Estimated USD per 1M tokens when the host CLI omits `cost` (e.g. subscription tiers).
-export function modelRates(modelName) {
-  const m = (modelName ?? "").toLowerCase();
-  if (m.includes("opus")) return { in: 5.0, out: 25.0 };
-  if (m.includes("sonnet")) return { in: 3.0, out: 15.0 };
-  if (m.includes("haiku")) return { in: 1.0, out: 5.0 };
-  if (/\b(flash|lite|mini)\b/.test(m)) return { in: 0.3, out: 2.5 };
-  if (m.includes("codex") || m.includes("gpt") || /^o[134]/.test(m)) return { in: 2.5, out: 10.0 };
-  return { in: 2.0, out: 12.0 };
 }
 
 function normalizeBucket(bucket) {
@@ -76,6 +69,59 @@ export function findQuotaBucket(quotas, preferredKeys, fallbackRe) {
   return hit ? hit[1] : null;
 }
 
+const NON_SUBSCRIPTION_MODE_RE = /^(?:api(?:[-_]?key)?|metered|payg|pay[-_]?as[-_]?you[-_]?go|credits?|bedrock|vertex(?:[-_]?ai)?|foundry|azure|openrouter|none)$/i;
+const METERED_ROUTE_RE = /(?:^|\/)(?:bedrock|vertex(?:[-_]?ai)?|foundry|azure|openrouter)(?:\/|$)|^arn:aws:bedrock:/i;
+const isTruthyEnv = (v) => /^(?:1|true|yes)$/i.test(String(v ?? "").trim());
+const isFalsyEnv = (v) => /^(?:0|false|no)$/i.test(String(v ?? "").trim());
+
+/** Determine whether the current session is subscription-backed (as opposed to API key / metered cloud billing). */
+export function isSubscriptionSession(data, options = {}) {
+  if (typeof options.isSubscription === "boolean") return options.isSubscription;
+
+  const env = options.env;
+  if (env) {
+    if (isTruthyEnv(env.AGENT_STATUSLINE_SUBSCRIPTION)) return true;
+    if (isFalsyEnv(env.AGENT_STATUSLINE_SUBSCRIPTION)) return false;
+  }
+
+  if (data?.is_subscription === false || data?.subscription === false) return false;
+
+  const modeFields = [
+    data?.billing_mode,
+    data?.billing?.mode,
+    data?.auth_mode,
+    data?.auth?.mode,
+    data?.subscription_type,
+    data?.plan,
+  ];
+  if (modeFields.some((v) => typeof v === "string" && NON_SUBSCRIPTION_MODE_RE.test(v.trim()))) {
+    return false;
+  }
+
+  const modelId = typeof data?.model === "string" ? data.model : data?.model?.id || data?.model?.display_name || "";
+  const routeFields = [data?.api_provider, data?.route, modelId];
+  if (routeFields.some((v) => typeof v === "string" && METERED_ROUTE_RE.test(v.trim()))) {
+    return false;
+  }
+
+  if (env) {
+    if (
+      isTruthyEnv(env.CLAUDE_CODE_USE_BEDROCK) ||
+      isTruthyEnv(env.CLAUDE_CODE_USE_VERTEX) ||
+      isTruthyEnv(env.CLAUDE_CODE_USE_FOUNDRY) ||
+      isTruthyEnv(env.GOOGLE_GENAI_USE_VERTEXAI)
+    ) {
+      return false;
+    }
+    const lowerModel = modelId.toLowerCase();
+    if (/claude|opus|sonnet|haiku/.test(lowerModel) && env.ANTHROPIC_API_KEY) return false;
+    if (/gemini/.test(lowerModel) && (env.GEMINI_API_KEY || env.GOOGLE_API_KEY)) return false;
+    if (/codex|gpt|^o[134]/.test(lowerModel) && env.OPENAI_API_KEY) return false;
+  }
+
+  return true;
+}
+
 export function renderStatusline(data, options = {}) {
   if (!data || typeof data !== "object") return "";
   const noColor = Boolean(options.noColor);
@@ -106,37 +152,57 @@ export function renderStatusline(data, options = {}) {
   const totalOut = cw?.total_output_tokens ?? 0;
   if (cw) parts.push(paint(ANSI.magenta, `Total: ${formatTokens(totalIn + totalOut)}`, noColor));
 
-  // 4. Session cost (green) — exact from CLI when provided, else token-based estimate
+  // 4. Session + daily cost (green) — exact from CLI or local session DB, else token-based estimate
   const exactUsd = data.cost?.total_usd ?? data.cost?.total_cost_usd;
-  const rates = modelRates(modelName);
-  const usd = typeof exactUsd === "number" && Number.isFinite(exactUsd)
-    ? exactUsd
-    : cw ? (totalIn / 1_000_000) * rates.in + (totalOut / 1_000_000) * rates.out : null;
-  if (usd !== null) parts.push(paint(ANSI.green, `Cost: $${usd.toFixed(2)}`, noColor));
+  const localSessionUsd = typeof options.sessionCostUsd === "number" && Number.isFinite(options.sessionCostUsd)
+    ? options.sessionCostUsd
+    : null;
+  const fallbackUsd = cw
+    ? calculateUsageCost(modelName, {
+        inputTokens: totalIn,
+        outputTokens: totalOut,
+        cacheWriteTokens: cw.total_cache_creation_input_tokens ?? 0,
+        cacheReadTokens: cw.total_cache_read_input_tokens ?? 0,
+      })
+    : null;
+  const usd = typeof exactUsd === "number" && Number.isFinite(exactUsd) ? exactUsd : localSessionUsd ?? fallbackUsd;
+  const rawTodayUsd = typeof options.todayCostUsd === "number" && Number.isFinite(options.todayCostUsd)
+    ? options.todayCostUsd
+    : null;
+  const todayUsd = rawTodayUsd !== null && usd !== null ? Math.max(rawTodayUsd, usd) : rawTodayUsd;
 
-  // 5. 5-hour quota remaining (yellow, red below 20%)
-  const quotas = data.quota ?? data.quotas ?? data.rate_limits;
-  const fiveHour = findQuotaBucket(
-    quotas,
-    isGemini ? ["gemini-5h", "5h", "five_hour"] : ["3p-5h", "claude-5h", "five_hour", "5h"],
-    /5h|five_hour/i,
-  );
-  if (fiveHour) {
-    const remPct = clampPct(fiveHour.remaining_fraction * 100);
-    const reset = formatDuration(fiveHour.reset_in_seconds);
-    const color = remPct >= 20 ? ANSI.yellow : ANSI.red;
-    parts.push(paint(color, `5h: ${remPct}% left${reset ? ` (resets in ${reset})` : ""}`, noColor));
+  if (usd !== null && todayUsd !== null) {
+    parts.push(paint(ANSI.green, `Cost: $${usd.toFixed(2)} ($${todayUsd.toFixed(2)} today)`, noColor));
+  } else if (usd !== null) {
+    parts.push(paint(ANSI.green, `Cost: $${usd.toFixed(2)}`, noColor));
+  } else if (todayUsd !== null) {
+    parts.push(paint(ANSI.green, `Cost: $${todayUsd.toFixed(2)} today`, noColor));
   }
 
-  // 6. Weekly quota remaining (brightBlue)
-  const weekly = findQuotaBucket(
-    quotas,
-    isGemini ? ["gemini-weekly", "weekly", "seven_day"] : ["3p-weekly", "claude-weekly", "seven_day", "weekly"],
-    /weekly|7d|seven_day/i,
-  );
-  if (weekly) {
-    const remPct = clampPct(weekly.remaining_fraction * 100);
-    parts.push(paint(ANSI.brightBlue, `Weekly: ${remPct}% left`, noColor));
+  // 5-6. Quota remaining (subscription-backed sessions only)
+  if (isSubscriptionSession(data, options)) {
+    const quotas = data.quota ?? data.quotas ?? data.rate_limits;
+    const fiveHour = findQuotaBucket(
+      quotas,
+      isGemini ? ["gemini-5h", "5h", "five_hour"] : ["3p-5h", "claude-5h", "five_hour", "5h"],
+      /5h|five_hour/i,
+    );
+    if (fiveHour) {
+      const remPct = clampPct(fiveHour.remaining_fraction * 100);
+      const reset = formatDuration(fiveHour.reset_in_seconds);
+      const color = remPct >= 20 ? ANSI.yellow : ANSI.red;
+      parts.push(paint(color, `5h: ${remPct}% left${reset ? ` (resets in ${reset})` : ""}`, noColor));
+    }
+
+    const weekly = findQuotaBucket(
+      quotas,
+      isGemini ? ["gemini-weekly", "weekly", "seven_day"] : ["3p-weekly", "claude-weekly", "seven_day", "weekly"],
+      /weekly|7d|seven_day/i,
+    );
+    if (weekly) {
+      const remPct = clampPct(weekly.remaining_fraction * 100);
+      parts.push(paint(ANSI.brightBlue, `Weekly: ${remPct}% left`, noColor));
+    }
   }
 
   return parts.join(paint(ANSI.brightBlack, " | ", noColor));
