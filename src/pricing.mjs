@@ -100,23 +100,13 @@ const FALLBACK_RULES = Object.freeze([
 const DEFAULT_RATES = Object.freeze({ in: 2.0, out: 12.0, cacheWrite: 2.0, cacheRead: 0.2 });
 
 const roundRate = (usdPerMillion) => Math.round(usdPerMillion * 1e6) / 1e6;
-const safeTokens = (n) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0);
+const safeTokens = (n) => (Number.isFinite(n) && n > 0 ? n : 0);
 const nonEmptyStr = (v) => (typeof v === "string" && v.trim() ? v.trim() : "");
 const isValidTuple = (t) =>
-  Array.isArray(t) &&
-  typeof t[0] === "number" &&
-  Number.isFinite(t[0]) &&
-  t[0] >= 0 &&
-  typeof t[1] === "number" &&
-  Number.isFinite(t[1]) &&
-  t[1] >= 0;
+  Array.isArray(t) && Number.isFinite(t[0]) && t[0] >= 0 && Number.isFinite(t[1]) && t[1] >= 0;
 
-function safePerMillion(perToken) {
-  if (typeof perToken !== "number" || !Number.isFinite(perToken) || perToken < 0 || perToken > MAX_PER_TOKEN_USD) {
-    return null;
-  }
-  return roundRate(perToken * ONE_MILLION);
-}
+const safePerMillion = (perToken) =>
+  Number.isFinite(perToken) && perToken >= 0 && perToken <= MAX_PER_TOKEN_USD ? roundRate(perToken * ONE_MILLION) : null;
 
 /** Resolve the local cache file path for stripped LiteLLM pricing data. */
 export function getPricingCachePath(options = {}) {
@@ -226,13 +216,12 @@ export function readPricingCache(options = {}) {
   const cachePath = getPricingCachePath(options);
   try {
     const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
-    if (parsed && typeof parsed === "object" && parsed.models && typeof parsed.models === "object" && !Array.isArray(parsed.models)) {
-      return parsed;
-    }
+    return parsed && typeof parsed === "object" && parsed.models && typeof parsed.models === "object" && !Array.isArray(parsed.models)
+      ? parsed
+      : null;
   } catch {
-    // Missing or unreadable cache.
+    return null;
   }
-  return null;
 }
 
 /** Return true when the pricing cache is missing or past its refresh/retry cooldown. */
@@ -302,8 +291,6 @@ export async function refreshPricingCache(options = {}) {
   }
 }
 
-// --- In-memory memoized lookup index ---
-
 let memoPath = null;
 let memoModels = null;
 let memoSortedKeys = null;
@@ -339,8 +326,8 @@ function getLookupIndex(options = {}) {
 function tupleToRates(modelName, tuple) {
   const [input, output, explicitCacheWrite, explicitCacheRead] = tuple;
   const isAnthropic = /claude|anthropic|opus|sonnet|haiku/i.test(modelName);
-  const cw = typeof explicitCacheWrite === "number" && Number.isFinite(explicitCacheWrite) ? explicitCacheWrite : null;
-  const cr = typeof explicitCacheRead === "number" && Number.isFinite(explicitCacheRead) ? explicitCacheRead : null;
+  const cw = Number.isFinite(explicitCacheWrite) ? explicitCacheWrite : null;
+  const cr = Number.isFinite(explicitCacheRead) ? explicitCacheRead : null;
   const cacheWrite = cw ?? (isAnthropic ? roundRate(input * 1.25) : input);
   const cacheRead = cr ?? roundRate(input * 0.1);
   return { in: input, out: output, cacheWrite, cacheRead };

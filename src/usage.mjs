@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { calculateUsageCost } from "./pricing.mjs";
+import { nonNegativeNum, resolveCacheTierTtl } from "./statusline.mjs";
 
 const require = createRequire(import.meta.url);
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
@@ -42,8 +43,6 @@ export function getLocalDayBounds(now = new Date()) {
 }
 
 const isWithinBounds = (tsMs, bounds) => !bounds || (tsMs >= bounds.start && tsMs < bounds.end);
-
-// --- Minimal protobuf wire decoder for Antigravity SQLite blobs ---
 
 function readVarint(data, start) {
   let value = 0n;
@@ -174,13 +173,15 @@ function extractAntigravityModel(chatFields) {
   return placeholder ?? "";
 }
 
-function extractAntigravityTimestampMs(chatFields, stepIndices, stepMap, fallbackMs) {
+function extractAntigravityTimestampMs(chatFields, rootFields, getStepMap, fallbackMs) {
   const startMeta = firstField(chatFields, 9)?.bytes;
   if (startMeta) {
     const ts = fieldTimestampMs(firstField(parseProtoFields(startMeta), 4));
     if (ts !== null) return ts;
   }
-  if (stepIndices.length > 0 && stepMap) {
+  const stepIndices = rootFields.filter((f) => f.number === 2 && f.bytes).flatMap((f) => decodePackedVarints(f.bytes));
+  const stepMap = stepIndices.length > 0 ? getStepMap() : null;
+  if (stepMap) {
     const meta = stepMap.get(stepIndices[0]);
     if (meta) {
       const ts = fieldTimestampMs(firstField(parseProtoFields(toBytes(meta)), 1));
@@ -190,29 +191,43 @@ function extractAntigravityTimestampMs(chatFields, stepIndices, stepMap, fallbac
   return fallbackMs;
 }
 
-/** Parse an Antigravity `.db` file and return USD cost (filtered by `bounds` when provided). */
-export function parseAntigravityDbCost(dbPath, bounds = null, pricingOptions = {}) {
+function dbLatestMtimeMs(dbPath) {
+  let latest = statSync(dbPath).mtimeMs;
+  try {
+    latest = Math.max(latest, statSync(`${dbPath}-wal`).mtimeMs);
+  } catch {
+    // No WAL sidecar present.
+  }
+  return latest;
+}
+
+function loadAntigravityStepMap(db) {
+  try {
+    return new Map(db.prepare("SELECT idx, metadata FROM steps ORDER BY idx").all().map((r) => [r.idx, r.metadata]));
+  } catch {
+    return null;
+  }
+}
+
+/** Parse an Antigravity `.db` file and return USD cost and latest generation timestamp (filtered by `bounds` when provided). */
+export function parseAntigravityDb(dbPath, bounds = null, options = {}) {
   const DatabaseSync = loadDatabaseSync();
   if (!DatabaseSync) return null;
 
+  const needTimestamps = Boolean(bounds) || options.includeTimestamps !== false;
+  const needCost = options.includeCost !== false;
   let db;
   try {
-    const fallbackMs = statSync(dbPath).mtimeMs;
+    const fallbackMs = needTimestamps ? dbLatestMtimeMs(dbPath) : null;
     db = new DatabaseSync(dbPath, { readOnly: true });
     const rows = db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx").all();
-    if (!rows.length) return 0;
+    if (!rows.length) return { costUsd: 0, lastActivityMs: null };
 
-    let stepMap = null;
-    if (bounds) {
-      try {
-        stepMap = new Map(db.prepare("SELECT idx, metadata FROM steps ORDER BY idx").all().map((r) => [r.idx, r.metadata]));
-      } catch {
-        stepMap = null;
-      }
-    }
-
+    let stepMap;
+    const getStepMap = () => (stepMap === undefined ? (stepMap = loadAntigravityStepMap(db)) : stepMap);
     const seenIds = new Set();
     let totalUsd = 0;
+    let lastActivityMs = null;
 
     for (const row of rows) {
       const rootFields = parseProtoFields(toBytes(row.data));
@@ -234,22 +249,24 @@ export function parseAntigravityDbCost(dbPath, bounds = null, pricingOptions = {
       if (seenIds.has(respId)) continue;
       seenIds.add(respId);
 
-      if (bounds) {
-        const stepIndices = rootFields.filter((f) => f.number === 2 && f.bytes).flatMap((f) => decodePackedVarints(f.bytes));
-        const tsMs = extractAntigravityTimestampMs(chatFields, stepIndices, stepMap, fallbackMs);
-        if (!isWithinBounds(tsMs, bounds)) continue;
+      if (needTimestamps) {
+        const tsMs = extractAntigravityTimestampMs(chatFields, rootFields, getStepMap, fallbackMs);
+        if (bounds && !isWithinBounds(tsMs, bounds)) continue;
+        if (tsMs !== null) lastActivityMs = lastActivityMs === null ? tsMs : Math.max(lastActivityMs, tsMs);
       }
 
-      const model = extractAntigravityModel(chatFields);
-      totalUsd += calculateUsageCost(model, {
-        inputTokens,
-        outputTokens: totalOutputTokens,
-        cacheWriteTokens: fieldPositiveInt(firstField(usageFields, 4)),
-        cacheReadTokens: fieldPositiveInt(firstField(usageFields, 5)),
-      }, pricingOptions);
+      if (needCost) {
+        const model = extractAntigravityModel(chatFields);
+        totalUsd += calculateUsageCost(model, {
+          inputTokens,
+          outputTokens: totalOutputTokens,
+          cacheWriteTokens: fieldPositiveInt(firstField(usageFields, 4)),
+          cacheReadTokens: fieldPositiveInt(firstField(usageFields, 5)),
+        }, options);
+      }
     }
 
-    return totalUsd;
+    return { costUsd: totalUsd, lastActivityMs };
   } catch {
     return null;
   } finally {
@@ -261,7 +278,9 @@ export function parseAntigravityDbCost(dbPath, bounds = null, pricingOptions = {
   }
 }
 
-// --- Claude Code JSONL reader ---
+/** Parse an Antigravity `.db` file and return USD cost (filtered by `bounds` when provided). */
+export const parseAntigravityDbCost = (dbPath, bounds = null, pricingOptions = {}) =>
+  parseAntigravityDb(dbPath, bounds, { ...pricingOptions, includeTimestamps: Boolean(bounds) })?.costUsd ?? null;
 
 function collectJsonlFilesModifiedSince(dir, minMtimeMs, out = []) {
   let entries;
@@ -278,20 +297,19 @@ function collectJsonlFilesModifiedSince(dir, minMtimeMs, out = []) {
       try {
         if (statSync(full).mtimeMs >= minMtimeMs) out.push(full);
       } catch {
-        // Skip unreadable entries.
+        continue;
       }
     }
   }
   return out;
 }
 
-/** Parse a Claude Code `.jsonl` transcript and return USD cost within `bounds`. */
-export function parseClaudeJsonlCost(filePath, bounds = null, seenMsgIds = new Set(), pricingOptions = {}) {
+function readClaudeAssistantEntries(filePath) {
   let raw;
   try {
     raw = readFileSync(filePath, "utf8");
   } catch {
-    return 0;
+    return null;
   }
 
   // Deduplicate streaming chunks per message.id within the file (last chunk carries final usage).
@@ -315,33 +333,83 @@ export function parseClaudeJsonlCost(filePath, bounds = null, seenMsgIds = new S
     else unkeyed.push(entry);
   }
 
-  let totalUsd = 0;
-  const entries = [...byMsgId.values(), ...unkeyed];
+  return [...byMsgId.values(), ...unkeyed];
+}
+
+const hasClaudeUsageTokens = (u) =>
+  (u.input_tokens ?? 0) > 0 ||
+  (u.output_tokens ?? 0) > 0 ||
+  (u.cache_creation_input_tokens ?? 0) > 0 ||
+  (u.cache_read_input_tokens ?? 0) > 0 ||
+  (u.cache_creation?.ephemeral_1h_input_tokens ?? 0) > 0 ||
+  (u.cache_creation?.ephemeral_5m_input_tokens ?? 0) > 0;
+
+function parseClaudeJsonl(filePath, bounds = null, seenMsgIds = new Set(), options = {}) {
+  const entries = readClaudeAssistantEntries(filePath);
+  if (!entries) return null;
+
+  const needCost = options.includeCost !== false;
+  let costUsd = 0;
+  let hasAnyUsage = false;
+  let lastActivityMs = null;
+  let lastTierTsMs = -Infinity;
+  let ttlSeconds = null;
 
   for (const entry of entries) {
+    const u = entry.message.usage;
+    if (!hasClaudeUsageTokens(u)) continue;
+
     const msgId = entry.message.id;
     if (msgId) {
       if (seenMsgIds.has(msgId)) continue;
       seenMsgIds.add(msgId);
     }
-    if (bounds) {
-      const tsMs = Date.parse(entry.timestamp ?? "");
-      if (Number.isNaN(tsMs) || !isWithinBounds(tsMs, bounds)) continue;
+
+    const parsedTs = Date.parse(entry.timestamp ?? "");
+    const tsMs = Number.isNaN(parsedTs) ? null : parsedTs;
+    if (bounds && (tsMs === null || !isWithinBounds(tsMs, bounds))) continue;
+
+    hasAnyUsage = true;
+    if (tsMs !== null) lastActivityMs = lastActivityMs === null ? tsMs : Math.max(lastActivityMs, tsMs);
+
+    const tierTtl = resolveCacheTierTtl(u);
+    const orderKey = tsMs ?? lastTierTsMs;
+    if (tierTtl !== null && orderKey >= lastTierTsMs) {
+      lastTierTsMs = orderKey;
+      ttlSeconds = tierTtl;
     }
-    const u = entry.message.usage;
-    totalUsd += calculateUsageCost(entry.message.model, {
-      inputTokens: u.input_tokens ?? 0,
-      outputTokens: u.output_tokens ?? 0,
-      cacheWriteTokens: u.cache_creation_input_tokens ?? 0,
-      oneHourCacheWriteTokens: u.cache_creation?.ephemeral_1h_input_tokens ?? 0,
-      cacheReadTokens: u.cache_read_input_tokens ?? 0,
-    }, pricingOptions);
+
+    if (needCost) {
+      costUsd += calculateUsageCost(entry.message.model, {
+        inputTokens: u.input_tokens ?? 0,
+        outputTokens: u.output_tokens ?? 0,
+        cacheWriteTokens: u.cache_creation_input_tokens ?? 0,
+        oneHourCacheWriteTokens: u.cache_creation?.ephemeral_1h_input_tokens ?? 0,
+        cacheReadTokens: u.cache_read_input_tokens ?? 0,
+      }, options);
+    }
   }
 
-  return totalUsd;
+  if (hasAnyUsage && lastActivityMs === null && !bounds) {
+    try {
+      lastActivityMs = statSync(filePath).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+
+  return { costUsd, lastActivityMs: hasAnyUsage ? lastActivityMs : null, ttlSeconds };
 }
 
-// --- Codex JSONL reader ---
+/** Parse a Claude Code `.jsonl` transcript and return USD cost within `bounds`. */
+export const parseClaudeJsonlCost = (filePath, bounds = null, seenMsgIds = new Set(), pricingOptions = {}) =>
+  parseClaudeJsonl(filePath, bounds, seenMsgIds, pricingOptions)?.costUsd ?? 0;
+
+/** Extract the latest prompt-cache activity timestamp and TTL tier from a Claude Code `.jsonl` transcript. */
+export function parseClaudeJsonlCacheState(filePath) {
+  const parsed = parseClaudeJsonl(filePath, null, new Set(), { includeCost: false });
+  return parsed?.lastActivityMs != null ? { lastActivityMs: parsed.lastActivityMs, ttlSeconds: parsed.ttlSeconds } : null;
+}
 
 function normalizeCodexCost(model, usage, pricingOptions = {}) {
   const rawInput = Math.max(0, usage.input_tokens ?? 0);
@@ -358,25 +426,39 @@ function normalizeCodexCost(model, usage, pricingOptions = {}) {
   }, pricingOptions);
 }
 
-/** Parse a Codex rollout `.jsonl` file and return USD cost within `bounds`. */
-export function parseCodexJsonlCost(filePath, bounds = null, seenKeys = new Set(), pricingOptions = {}) {
+const hasCodexUsageTokens = (u) =>
+  (u?.input_tokens ?? 0) > 0 ||
+  (u?.cached_input_tokens ?? 0) > 0 ||
+  (u?.cache_write_input_tokens ?? 0) > 0 ||
+  (u?.output_tokens ?? 0) > 0;
+
+function parseCodexJsonl(filePath, bounds = null, seenKeys = new Set(), options = {}) {
   let raw;
   try {
     raw = readFileSync(filePath, "utf8");
   } catch {
-    return 0;
+    return null;
   }
 
+  const needCost = options.includeCost !== false;
   let sessionModel = "codex";
   let hasTokenUsageRecord = false;
   let prevTotal = { input: 0, cached: 0, cacheWrite: 0, output: 0, total: -1 };
   let recordUsd = 0;
   let eventUsd = 0;
+  let hasRecordUsage = false;
+  let hasEventUsage = false;
+  let recordLastMs = null;
+  let eventLastMs = null;
   const sessionKey = basename(filePath, ".jsonl");
 
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
-    if (!line.includes("turn_context") && !line.includes("session_meta") && !line.includes("token_count") && !line.includes("token_usage_record")) {
+    if (
+      (!needCost || (!line.includes("turn_context") && !line.includes("session_meta"))) &&
+      !line.includes("token_count") &&
+      !line.includes("token_usage_record")
+    ) {
       continue;
     }
     let entry;
@@ -386,15 +468,16 @@ export function parseCodexJsonlCost(filePath, bounds = null, seenKeys = new Set(
       continue;
     }
 
-    if ((entry.type === "turn_context" || entry.type === "session_meta") && typeof entry.payload?.model === "string") {
+    if (needCost && (entry.type === "turn_context" || entry.type === "session_meta") && typeof entry.payload?.model === "string") {
       sessionModel = entry.payload.model;
       continue;
     }
 
-    const tsMs = Date.parse(entry.timestamp ?? "");
-    const inRange = !bounds || (!Number.isNaN(tsMs) && isWithinBounds(tsMs, bounds));
+    const parsedTs = Date.parse(entry.timestamp ?? "");
+    const tsMs = Number.isNaN(parsedTs) ? null : parsedTs;
+    const inRange = !bounds || (tsMs !== null && isWithinBounds(tsMs, bounds));
 
-    if (entry.type === "token_usage_record" && entry.payload?.usage) {
+    if (entry.type === "token_usage_record" && hasCodexUsageTokens(entry.payload?.usage)) {
       hasTokenUsageRecord = true;
       const respId = entry.payload.response_id;
       const dedupKey = respId ? `codex:${respId}` : null;
@@ -402,7 +485,11 @@ export function parseCodexJsonlCost(filePath, bounds = null, seenKeys = new Set(
         if (seenKeys.has(dedupKey)) continue;
         seenKeys.add(dedupKey);
       }
-      if (inRange) recordUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, entry.payload.usage, pricingOptions);
+      if (inRange) {
+        hasRecordUsage = true;
+        if (tsMs !== null) recordLastMs = recordLastMs === null ? tsMs : Math.max(recordLastMs, tsMs);
+        if (needCost) recordUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, entry.payload.usage, options);
+      }
       continue;
     }
 
@@ -410,7 +497,7 @@ export function parseCodexJsonlCost(filePath, bounds = null, seenKeys = new Set(
       const info = entry.payload.info;
       if (!info) continue;
       const total = info.total_token_usage;
-      const cumulative = typeof total?.total_tokens === "number" ? total.total_tokens : null;
+      const cumulative = Number.isFinite(total?.total_tokens) ? total.total_tokens : null;
       if (cumulative !== null && cumulative === prevTotal.total) continue;
 
       const last = info.last_token_usage;
@@ -439,21 +526,47 @@ export function parseCodexJsonlCost(filePath, bounds = null, seenKeys = new Set(
           total: cumulative ?? prevTotal.total,
         };
       }
-      if (!usage) continue;
+      if (!hasCodexUsageTokens(usage)) continue;
 
       const dedupKey = cumulative !== null ? `codex:${sessionKey}:${cumulative}` : null;
       if (dedupKey) {
         if (seenKeys.has(dedupKey)) continue;
         seenKeys.add(dedupKey);
       }
-      if (inRange) eventUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, usage, pricingOptions);
+      if (inRange) {
+        hasEventUsage = true;
+        if (tsMs !== null) eventLastMs = eventLastMs === null ? tsMs : Math.max(eventLastMs, tsMs);
+        if (needCost) eventUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, usage, options);
+      }
     }
   }
 
-  return hasTokenUsageRecord ? recordUsd : eventUsd;
+  const hasAnyUsage = hasTokenUsageRecord ? hasRecordUsage : hasEventUsage;
+  let lastActivityMs = hasTokenUsageRecord ? recordLastMs : eventLastMs;
+  if (hasAnyUsage && lastActivityMs === null && !bounds) {
+    try {
+      lastActivityMs = statSync(filePath).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+
+  return {
+    costUsd: hasTokenUsageRecord ? recordUsd : eventUsd,
+    lastActivityMs: hasAnyUsage ? lastActivityMs : null,
+    ttlSeconds: null,
+  };
 }
 
-// --- High-level local cost resolvers ---
+/** Parse a Codex rollout `.jsonl` file and return USD cost within `bounds`. */
+export const parseCodexJsonlCost = (filePath, bounds = null, seenKeys = new Set(), pricingOptions = {}) =>
+  parseCodexJsonl(filePath, bounds, seenKeys, pricingOptions)?.costUsd ?? 0;
+
+/** Extract the latest prompt-cache activity timestamp from a Codex rollout `.jsonl` file. */
+export function parseCodexJsonlCacheState(filePath) {
+  const parsed = parseCodexJsonl(filePath, null, new Set(), { includeCost: false });
+  return parsed?.lastActivityMs != null ? { lastActivityMs: parsed.lastActivityMs, ttlSeconds: null } : null;
+}
 
 function defaultRoots(homeDir, env = process.env) {
   const home = homeDir || homedir();
@@ -470,31 +583,112 @@ function defaultRoots(homeDir, env = process.env) {
   };
 }
 
-/** Look up exact session cost (including cache reads) for an Antigravity conversation `.db`. */
-export function getAntigravitySessionCost(conversationId, options = {}) {
-  if (!conversationId || typeof conversationId !== "string") return null;
-  const safeId = basename(conversationId);
+function sanitizeSessionId(sessionId) {
+  if (!sessionId || typeof sessionId !== "string") return null;
+  const safeId = basename(sessionId.trim());
+  return safeId && safeId !== "." && safeId !== ".." ? safeId : null;
+}
+
+function findAntigravityDbPath(conversationId, options = {}) {
+  const safeId = sanitizeSessionId(conversationId);
+  if (!safeId) return null;
   const roots = options.roots?.antigravity ?? defaultRoots(options.homeDir, options.env).antigravity;
 
   for (const dir of roots) {
     const dbPath = join(dir, `${safeId}.db`);
     try {
-      if (statSync(dbPath).isFile()) return parseAntigravityDbCost(dbPath, null, options);
+      if (statSync(dbPath).isFile()) return dbPath;
     } catch {
-      // Try next root.
+      continue;
     }
   }
   return null;
 }
 
-function dbLatestMtimeMs(dbPath) {
-  let latest = statSync(dbPath).mtimeMs;
+function findNewestMatchingFile(dirs, matchName) {
+  let bestPath = null;
+  let bestMtime = -Infinity;
+
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && matchName(entry.name)) {
+        try {
+          const mtime = statSync(full).mtimeMs;
+          if (mtime > bestMtime) {
+            bestMtime = mtime;
+            bestPath = full;
+          }
+        } catch {
+          continue;
+        }
+      }
+    }
+  };
+
+  for (const dir of dirs ?? []) walk(dir);
+  return bestPath;
+}
+
+function resolveExistingFile(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) return null;
+  const trimmed = filePath.trim();
   try {
-    latest = Math.max(latest, statSync(`${dbPath}-wal`).mtimeMs);
+    return statSync(trimmed).isFile() ? trimmed : null;
   } catch {
-    // No WAL sidecar present.
+    return null;
   }
-  return latest;
+}
+
+function resolveAntigravitySessionDb(data, options = {}) {
+  const rawTranscript = typeof data?.transcript_path === "string" ? data.transcript_path.trim() : "";
+  if (rawTranscript) return rawTranscript.endsWith(".db") ? resolveExistingFile(rawTranscript) : null;
+  return findAntigravityDbPath(data?.conversation_id ?? data?.session_id, options);
+}
+
+function resolveJsonlSessionCacheState(data, options = {}) {
+  const rawTranscript = typeof data?.transcript_path === "string" ? data.transcript_path.trim() : "";
+  if (rawTranscript) {
+    const existing = !rawTranscript.endsWith(".db") ? resolveExistingFile(rawTranscript) : null;
+    return existing ? (parseClaudeJsonlCacheState(existing) ?? parseCodexJsonlCacheState(existing)) : null;
+  }
+
+  const safeId = sanitizeSessionId(data?.session_id);
+  if (!safeId) return null;
+  const roots = options.roots ?? defaultRoots(options.homeDir, options.env);
+
+  const claudeFile = findNewestMatchingFile(roots.claude, (name) => name === `${safeId}.jsonl`);
+  if (claudeFile) return parseClaudeJsonlCacheState(claudeFile);
+
+  const codexFile = findNewestMatchingFile(
+    roots.codex,
+    (name) => name === `${safeId}.jsonl` || name.endsWith(`-${safeId}.jsonl`),
+  );
+  return codexFile ? parseCodexJsonlCacheState(codexFile) : null;
+}
+
+/** Look up exact session cost (including cache reads) for an Antigravity conversation `.db`. */
+export function getAntigravitySessionCost(conversationId, options = {}) {
+  const dbPath = findAntigravityDbPath(conversationId, options);
+  return dbPath ? parseAntigravityDbCost(dbPath, null, options) : null;
+}
+
+/** Resolve prompt-cache activity timestamp and TTL tier from the active session's local transcript or DB. */
+export function resolveSessionCacheState(data, options = {}) {
+  const dbPath = resolveAntigravitySessionDb(data, options);
+  if (dbPath) {
+    const parsed = parseAntigravityDb(dbPath, null, { ...options, includeCost: false, includeTimestamps: true });
+    return parsed?.lastActivityMs != null ? { lastActivityMs: parsed.lastActivityMs, ttlSeconds: null } : null;
+  }
+  return resolveJsonlSessionCacheState(data, options);
 }
 
 /** Aggregate today's total USD cost across Antigravity, Claude Code, and Codex. */
@@ -504,7 +698,6 @@ export function getTodayTotalCost(options = {}) {
   let totalUsd = 0;
   let foundAnySource = false;
 
-  // 1. Antigravity (.db files modified today, including WAL sidecars)
   for (const dir of roots.antigravity ?? []) {
     let files;
     try {
@@ -528,7 +721,6 @@ export function getTodayTotalCost(options = {}) {
     }
   }
 
-  // 2. Claude Code (.jsonl files modified today, including subagents)
   const seenClaudeIds = new Set();
   for (const dir of roots.claude ?? []) {
     for (const file of collectJsonlFilesModifiedSince(dir, bounds.start)) {
@@ -537,7 +729,6 @@ export function getTodayTotalCost(options = {}) {
     }
   }
 
-  // 3. Codex (.jsonl files modified today)
   const seenCodexKeys = new Set();
   for (const dir of roots.codex ?? []) {
     for (const file of collectJsonlFilesModifiedSince(dir, bounds.start)) {
@@ -549,12 +740,32 @@ export function getTodayTotalCost(options = {}) {
   return foundAnySource ? totalUsd : null;
 }
 
-/** Resolve exact session cost (when omitted by CLI) and today's aggregate cost across local providers. */
-export function resolveLocalCosts(data, options = {}) {
-  const exactCliUsd = data?.cost?.total_usd ?? data?.cost?.total_cost_usd;
-  const hasExactCliUsd = typeof exactCliUsd === "number" && Number.isFinite(exactCliUsd) && exactCliUsd >= 0;
-  const conversationId = data?.conversation_id ?? data?.session_id;
-  const sessionCostUsd = hasExactCliUsd ? null : getAntigravitySessionCost(conversationId, options);
-  const todayCostUsd = getTodayTotalCost(options);
-  return { sessionCostUsd, todayCostUsd };
+/** Resolve local costs and/or active session prompt-cache state, reusing a single Antigravity DB read when possible. */
+export function resolveLocalSessionData(data, options = {}) {
+  const includeCosts = options.includeCosts !== false;
+  const includeCacheState = Boolean(options.includeCacheState);
+  const needSessionCost = includeCosts && nonNegativeNum(data?.cost?.total_usd ?? data?.cost?.total_cost_usd) === null;
+
+  let sessionCostUsd = null;
+  let cacheState = null;
+
+  if (needSessionCost || includeCacheState) {
+    const dbPath = resolveAntigravitySessionDb(data, options);
+    if (dbPath) {
+      const parsed = parseAntigravityDb(dbPath, null, {
+        ...options,
+        includeCost: needSessionCost,
+        includeTimestamps: includeCacheState,
+      });
+      if (needSessionCost) sessionCostUsd = parsed?.costUsd ?? null;
+      if (includeCacheState && parsed?.lastActivityMs != null) {
+        cacheState = { lastActivityMs: parsed.lastActivityMs, ttlSeconds: null };
+      }
+    } else if (includeCacheState) {
+      cacheState = resolveJsonlSessionCacheState(data, options);
+    }
+  }
+
+  const todayCostUsd = includeCosts ? getTodayTotalCost(options) : null;
+  return { sessionCostUsd, todayCostUsd, cacheState };
 }

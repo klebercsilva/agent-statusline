@@ -1,13 +1,12 @@
 #!/usr/bin/env node
-// Model (cyan) | Ctx (brightBlack) | Total (magenta) | Cost (green) | 5h left (yellow/red) | Weekly left (brightBlue)
 
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPricingCache, refreshPricingCache, shouldRefreshPricingCache } from "../src/pricing.mjs";
-import { renderStatusline } from "../src/statusline.mjs";
-import { resolveLocalCosts } from "../src/usage.mjs";
+import { isCacheTtlDisabled, isSubscriptionSession, isTruthyEnv, renderStatusline } from "../src/statusline.mjs";
+import { resolveLocalSessionData } from "../src/usage.mjs";
 
 const SELF_BIN = fileURLToPath(import.meta.url);
 const arg = process.argv[2];
@@ -57,25 +56,27 @@ async function main() {
   if (!raw) return;
   const data = JSON.parse(raw);
 
-  if (!process.env.AGENT_STATUSLINE_NO_PRICING_REFRESH) {
+  if (!isTruthyEnv(process.env.AGENT_STATUSLINE_NO_PRICING_REFRESH)) {
     const cache = readPricingCache();
     if (!cache) {
-      // First use on this machine: populate stripped cache once (fast timeout, silent offline fallback).
       await refreshPricingCache({ timeoutMs: 2500 });
     } else if (shouldRefreshPricingCache(cache)) {
-      // Subsequent starts: non-blocking ETag check in background (24h TTL, 5m retry if empty).
       spawnBackgroundRefresh();
     }
   }
 
-  const localCosts = process.env.AGENT_STATUSLINE_NO_LOCAL_COSTS
-    ? { sessionCostUsd: null, todayCostUsd: null }
-    : resolveLocalCosts(data);
+  const isSubscription = isSubscriptionSession(data, { env: process.env });
+  const localData = resolveLocalSessionData(data, {
+    env: process.env,
+    includeCosts: !isTruthyEnv(process.env.AGENT_STATUSLINE_NO_LOCAL_COSTS),
+    includeCacheState: !isSubscription && !isCacheTtlDisabled(process.env),
+  });
 
   const line = renderStatusline(data, {
     noColor: Boolean(process.env.NO_COLOR),
     env: process.env,
-    ...localCosts,
+    isSubscription,
+    ...localData,
   });
   if (line) process.stdout.write(`${line}\n`);
 }

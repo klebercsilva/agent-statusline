@@ -12,8 +12,9 @@ Fast, zero-dependency terminal statusline for CLI coding agents (`agy` / Antigra
 | `Ctx` | Bright Black | `context_window.current_usage` (or `used_percentage * context_window_size`) |
 | `Total` | Magenta | `context_window.total_input_tokens + total_output_tokens` |
 | `Cost` | Green | `cost.total_usd` / `cost.total_cost_usd` (or exact Antigravity `.db` / LiteLLM-aligned estimate) + `($X.XX today)` across Antigravity, Claude Code & Codex |
-| `5h` | Yellow (Red `< 20%`) | 5-hour quota bucket remaining % + reset countdown (omitted on non-subscription / API-key / LiteLLM proxy / metered sessions) |
-| `Weekly` | Bright Blue | Weekly quota bucket remaining % (omitted on non-subscription / API-key / LiteLLM proxy / metered sessions) |
+| `5h` | Yellow (Red `< 20%`) | 5-hour quota bucket remaining % + reset countdown (subscription sessions only) |
+| `Weekly` | Bright Blue | Weekly quota bucket remaining % (subscription sessions only) |
+| `Cache` | Yellow (Red `< 20%` or `cold`) | Prompt cache TTL time remaining before cold cache — shown instead of `5h` / `Weekly` on non-subscription / API-key / LiteLLM proxy / metered sessions (5m default, auto-detects 1h ephemeral cache) |
 
 ## Setup
 
@@ -64,6 +65,7 @@ Model rates are fetched automatically from LiteLLM's public `model_prices_and_co
 - Refresh manually: `agent-statusline --refresh-pricing`
 - Stay strictly offline: `AGENT_STATUSLINE_NO_PRICING_REFRESH=1`
 - Disable local daily log scanning: `AGENT_STATUSLINE_NO_LOCAL_COSTS=1`
+- Override prompt cache TTL (API-cost sessions): `AGENT_STATUSLINE_CACHE_TTL=5m` (accepts seconds, `5m`, `1h`, or `0` / `off` to hide)
 
 ## Development & Tests
 

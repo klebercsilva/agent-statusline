@@ -18,13 +18,30 @@ import {
   shouldRefreshPricingCache,
   stripLiteLLMData,
 } from "../src/pricing.mjs";
-import { ANSI, formatDuration, formatTokens, isSubscriptionSession, renderStatusline } from "../src/statusline.mjs";
+import {
+  ANSI,
+  DEFAULT_CACHE_TTL_SECONDS,
+  ONE_HOUR_CACHE_TTL_SECONDS,
+  formatCacheDuration,
+  formatDuration,
+  formatTokens,
+  isSubscriptionSession,
+  parseTtlSeconds,
+  renderStatusline,
+  resolveCacheTtlStatus,
+} from "../src/statusline.mjs";
 import {
   getAntigravitySessionCost,
+  getLocalDayBounds,
   getTodayTotalCost,
+  parseAntigravityDb,
   parseAntigravityDbCost,
+  parseClaudeJsonlCacheState,
   parseClaudeJsonlCost,
+  parseCodexJsonlCacheState,
   parseCodexJsonlCost,
+  resolveLocalSessionData,
+  resolveSessionCacheState,
 } from "../src/usage.mjs";
 
 const BIN = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/agent-statusline.mjs");
@@ -124,6 +141,33 @@ test("formatDuration formats minutes, hours with space, and days", () => {
   assert.equal(formatDuration(500289), "5d 18h");
 });
 
+test("formatCacheDuration and parseTtlSeconds handle seconds, minutes, hours, and invalid inputs", () => {
+  assert.equal(formatCacheDuration(0), null);
+  assert.equal(formatCacheDuration(-5), null);
+  assert.equal(formatCacheDuration(0.4), "1s");
+  assert.equal(formatCacheDuration(45), "45s");
+  assert.equal(formatCacheDuration(59), "59s");
+  assert.equal(formatCacheDuration(60), "1m 00s");
+  assert.equal(formatCacheDuration(65), "1m 05s");
+  assert.equal(formatCacheDuration(272), "4m 32s");
+  assert.equal(formatCacheDuration(300), "5m 00s");
+  assert.equal(formatCacheDuration(3599), "59m 59s");
+  assert.equal(formatCacheDuration(3600), "1h 00m");
+  assert.equal(formatCacheDuration(3661), "1h 01m");
+
+  assert.equal(parseTtlSeconds(300), 300);
+  assert.equal(parseTtlSeconds(0.4), 1);
+  assert.equal(parseTtlSeconds("0.2s"), 1);
+  assert.equal(parseTtlSeconds("300"), 300);
+  assert.equal(parseTtlSeconds("5m"), 300);
+  assert.equal(parseTtlSeconds("1h"), 3600);
+  assert.equal(parseTtlSeconds("90s"), 90);
+  assert.equal(parseTtlSeconds("1.5m"), 90);
+  assert.equal(parseTtlSeconds("0"), null);
+  assert.equal(parseTtlSeconds("-5m"), null);
+  assert.equal(parseTtlSeconds("invalid"), null);
+});
+
 test("getPricingCachePath isolates homeDir and ignores blank XDG_CACHE_HOME", () => {
   const fromBlankXdg = getPricingCachePath({ env: { XDG_CACHE_HOME: "   " } });
   assert.ok(isAbsolute(fromBlankXdg));
@@ -186,7 +230,7 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
       "text-embedding-3-small": { mode: "embedding", input_cost_per_token: 2e-8, output_cost_per_token: 0 },
     };
 
-    // 0. Initial offline failure records checkedAt cooldown stub without breaking fallback pricing
+    // Initial offline failure records checkedAt cooldown stub without breaking fallback pricing
     const r0 = await refreshPricingCache({
       cachePath,
       now: 500,
@@ -198,7 +242,7 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
     assert.deepEqual(readPricingCache({ cachePath }), { etag: null, checkedAt: 500, updatedAt: null, models: {} });
     assert.deepEqual(modelRates("Gemini 4 Carbon (High)", { cachePath }), { in: 4, out: 20, cacheWrite: 4, cacheRead: 0.2 });
 
-    // 1. First successful fetch populates stripped cache
+    // First successful fetch populates stripped cache
     const r1 = await refreshPricingCache({
       cachePath,
       now: 1000,
@@ -216,7 +260,7 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
       models: { "gemini-4-neon": [3, 15, null, 0.15] },
     });
 
-    // 2. Subsequent check returns 304 Not Modified
+    // Subsequent check returns 304 Not Modified
     const r2 = await refreshPricingCache({
       cachePath,
       now: 2000,
@@ -230,7 +274,7 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
     assert.equal(readPricingCache({ cachePath }).checkedAt, 2000);
     assert.equal(readPricingCache({ cachePath }).updatedAt, 1000);
 
-    // 3. New ETag with only non-chat metadata changes does not bump updatedAt
+    // New ETag with only non-chat metadata changes does not bump updatedAt
     const r3 = await refreshPricingCache({
       cachePath,
       now: 3000,
@@ -244,7 +288,7 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
     assert.deepEqual(r3, { status: "unchanged", count: 1 });
     assert.equal(readPricingCache({ cachePath }).updatedAt, 1000);
 
-    // 4. Transient HTTP 503 preserves cached models/etag while advancing checkedAt cooldown
+    // Transient HTTP 503 preserves cached models/etag while advancing checkedAt cooldown
     const rErr = await refreshPricingCache({
       cachePath,
       now: 3500,
@@ -258,7 +302,7 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
       models: { "gemini-4-neon": [3, 15, null, 0.15] },
     });
 
-    // 5. Actual chat model price change updates cache and updatedAt
+    // Actual chat model price change updates cache and updatedAt
     const r4 = await refreshPricingCache({
       cachePath,
       now: 4000,
@@ -462,8 +506,222 @@ test("omits quota limits on non-subscription sessions (payload, metered routes, 
   );
 });
 
+test("shows prompt cache TTL countdown or cold state instead of quota limits on non-subscription sessions", () => {
+  const nowMs = Date.parse("2026-12-05T16:30:00.000Z");
+  const basePayload = {
+    model: { id: "claude-sonnet-4-6", display_name: "Claude Sonnet" },
+    context_window: { total_input_tokens: 5000, total_output_tokens: 2000, context_window_size: 200000, used_percentage: 10, current_usage: null },
+    cost: { total_cost_usd: 0.12 },
+    rate_limits: {
+      five_hour: { used_percentage: 25 },
+      seven_day: { used_percentage: 40 },
+    },
+  };
+
+  // Warm 5m cache (>= 20% remaining -> yellow)
+  const warmPlain = renderStatusline(basePayload, {
+    noColor: true,
+    env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+    now: nowMs,
+    cacheState: { lastActivityMs: nowMs - 90_000, ttlSeconds: null },
+  });
+  assert.equal(warmPlain, "Model: Claude Sonnet | Ctx: 20.0k | Total: 7.0k | Cost: $0.12 | Cache: 3m 30s left");
+
+  const warmColored = renderStatusline(basePayload, {
+    env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+    now: nowMs,
+    cacheState: { lastActivityMs: nowMs - 90_000, ttlSeconds: null },
+  });
+  assert.ok(warmColored.includes(`${ANSI.yellow}Cache: 3m 30s left`));
+  assert.ok(!warmColored.includes("5h:"));
+  assert.ok(!warmColored.includes("Weekly:"));
+
+  // Exact 20% boundary (60s of 300s -> yellow, 59s of 300s -> red)
+  const atBoundary = renderStatusline(basePayload, {
+    env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+    now: nowMs,
+    cacheState: { lastActivityMs: nowMs - 240_000, ttlSeconds: null },
+  });
+  assert.ok(atBoundary.includes(`${ANSI.yellow}Cache: 1m 00s left`));
+
+  const belowBoundary = renderStatusline(basePayload, {
+    env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+    now: nowMs,
+    cacheState: { lastActivityMs: nowMs - 241_000, ttlSeconds: null },
+  });
+  assert.ok(belowBoundary.includes(`${ANSI.red}Cache: 59s left`));
+
+  // Low remaining (< 20% -> red)
+  const lowColored = renderStatusline(basePayload, {
+    env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+    now: nowMs,
+    cacheState: { lastActivityMs: nowMs - 255_000, ttlSeconds: null },
+  });
+  assert.ok(lowColored.includes(`${ANSI.red}Cache: 45s left`));
+
+  // Expired -> cold (red), including sub-0.5s TTL without NaN division
+  const coldColored = renderStatusline(basePayload, {
+    env: { ANTHROPIC_API_KEY: "sk-ant-test" },
+    now: nowMs,
+    cacheState: { lastActivityMs: nowMs - 305_000, ttlSeconds: null },
+  });
+  assert.ok(coldColored.includes(`${ANSI.red}Cache: cold`));
+  assert.deepEqual(
+    resolveCacheTtlStatus(basePayload, {
+      now: nowMs,
+      env: { AGENT_STATUSLINE_CACHE_TTL: "0.2s" },
+      cacheState: { lastActivityMs: nowMs - 5_000, ttlSeconds: null },
+    }),
+    { ttlSeconds: 1, remainingSeconds: 0, remainingPct: 0, isCold: true },
+  );
+
+  // 1h cache tier detected from transcript or payload or Claude-scoped env
+  const oneHourStatus = resolveCacheTtlStatus(basePayload, {
+    now: nowMs,
+    cacheState: { lastActivityMs: nowMs - 600_000, ttlSeconds: ONE_HOUR_CACHE_TTL_SECONDS },
+  });
+  assert.deepEqual(oneHourStatus, {
+    ttlSeconds: ONE_HOUR_CACHE_TTL_SECONDS,
+    remainingSeconds: 3000,
+    remainingPct: 83,
+    isCold: false,
+  });
+
+  const payload1h = renderStatusline(
+    {
+      ...basePayload,
+      billing_mode: "api_key",
+      context_window: {
+        ...basePayload.context_window,
+        current_usage: {
+          input_tokens: 1000,
+          cache_creation_input_tokens: 10000,
+          cache_read_input_tokens: 0,
+          cache_creation: { ephemeral_1h_input_tokens: 10000, ephemeral_5m_input_tokens: 0 },
+        },
+      },
+    },
+    { noColor: true, now: nowMs, cacheState: { lastActivityMs: nowMs - 720_000, ttlSeconds: null } },
+  );
+  assert.equal(payload1h, "Model: Claude Sonnet | Ctx: 11.0k | Total: 7.0k | Cost: $0.12 | Cache: 48m 00s left");
+
+  // Mixed 1h + 5m cache creation uses 5m TTL even when ENABLE_PROMPT_CACHING_1H=1 is set
+  const mixedStatus = resolveCacheTtlStatus(
+    {
+      ...basePayload,
+      context_window: {
+        ...basePayload.context_window,
+        current_usage: {
+          input_tokens: 1000,
+          cache_creation: { ephemeral_1h_input_tokens: 10000, ephemeral_5m_input_tokens: 2000 },
+        },
+      },
+    },
+    { now: nowMs, env: { ENABLE_PROMPT_CACHING_1H: "1" }, cacheState: { lastActivityMs: nowMs - 60_000, ttlSeconds: null } },
+  );
+  assert.equal(mixedStatus.ttlSeconds, DEFAULT_CACHE_TTL_SECONDS);
+  assert.equal(mixedStatus.remainingSeconds, 240);
+
+  // Env overrides (AGENT_STATUSLINE_CACHE_TTL, Claude-scoped ENABLE_PROMPT_CACHING_1H, disable flags)
+  assert.equal(
+    resolveCacheTtlStatus(basePayload, {
+      now: nowMs,
+      env: { AGENT_STATUSLINE_CACHE_TTL: "10m" },
+      cacheState: { lastActivityMs: nowMs - 120_000, ttlSeconds: 3600 },
+    }).remainingSeconds,
+    480,
+  );
+  assert.equal(
+    resolveCacheTtlStatus(basePayload, {
+      now: nowMs,
+      env: { ENABLE_PROMPT_CACHING_1H: "1" },
+      cacheState: { lastActivityMs: nowMs - 60_000, ttlSeconds: null },
+    }).ttlSeconds,
+    3600,
+  );
+  // ENABLE_PROMPT_CACHING_1H does not leak onto Gemini or Codex models
+  assert.equal(
+    resolveCacheTtlStatus(
+      { model: { display_name: "Gemini 4 Neon (High)" } },
+      { now: nowMs, env: { ENABLE_PROMPT_CACHING_1H: "1" }, cacheState: { lastActivityMs: nowMs - 60_000, ttlSeconds: null } },
+    ).ttlSeconds,
+    DEFAULT_CACHE_TTL_SECONDS,
+  );
+  assert.equal(
+    resolveCacheTtlStatus(
+      { model: { id: "gpt-5.4" } },
+      { now: nowMs, env: { ENABLE_PROMPT_CACHING_1H: "1" }, cacheState: { lastActivityMs: nowMs - 60_000, ttlSeconds: null } },
+    ).ttlSeconds,
+    DEFAULT_CACHE_TTL_SECONDS,
+  );
+  assert.equal(
+    resolveCacheTtlStatus(basePayload, {
+      now: nowMs,
+      env: { DISABLE_PROMPT_CACHING: "1" },
+      cacheState: { lastActivityMs: nowMs - 60_000, ttlSeconds: null },
+    }),
+    null,
+  );
+  assert.equal(
+    resolveCacheTtlStatus(basePayload, {
+      now: nowMs,
+      env: { AGENT_STATUSLINE_CACHE_TTL: "off" },
+      cacheState: { lastActivityMs: nowMs - 60_000, ttlSeconds: null },
+    }),
+    null,
+  );
+  assert.equal(
+    resolveCacheTtlStatus(basePayload, {
+      now: nowMs,
+      env: { AGENT_STATUSLINE_CACHE_TTL: "0" },
+      cacheState: { lastActivityMs: nowMs - 60_000, ttlSeconds: null },
+    }),
+    null,
+  );
+
+  // Explicit payload prompt_cache fields (expires_at, last_activity_at, ttl_seconds, remaining_seconds <= 0)
+  const fromExpiresAt = renderStatusline(
+    {
+      ...basePayload,
+      billing_mode: "metered",
+      prompt_cache: { expires_at: new Date(nowMs + 125_000).toISOString() },
+    },
+    { noColor: true, now: nowMs },
+  );
+  assert.equal(fromExpiresAt, "Model: Claude Sonnet | Ctx: 20.0k | Total: 7.0k | Cost: $0.12 | Cache: 2m 05s left");
+
+  const fromLastActivity = renderStatusline(
+    {
+      ...basePayload,
+      billing_mode: "metered",
+      prompt_cache: { last_activity_at: new Date(nowMs - 60_000).toISOString(), ttl_seconds: 600 },
+    },
+    { noColor: true, now: nowMs },
+  );
+  assert.equal(fromLastActivity, "Model: Claude Sonnet | Ctx: 20.0k | Total: 7.0k | Cost: $0.12 | Cache: 9m 00s left");
+
+  const fromNegativeRemaining = renderStatusline(
+    {
+      ...basePayload,
+      billing_mode: "metered",
+      prompt_cache: { remaining_seconds: -5 },
+    },
+    { noColor: true, now: nowMs },
+  );
+  assert.equal(fromNegativeRemaining, "Model: Claude Sonnet | Ctx: 20.0k | Total: 7.0k | Cost: $0.12 | Cache: cold");
+
+  // Subscription sessions keep showing 5h / Weekly even when cacheState is provided
+  const subOut = renderStatusline(basePayload, {
+    noColor: true,
+    now: nowMs,
+    cacheState: { lastActivityMs: nowMs - 60_000, ttlSeconds: 300 },
+  });
+  assert.equal(subOut, "Model: Claude Sonnet | Ctx: 20.0k | Total: 7.0k | Cost: $0.12 | 5h: 75% left | Weekly: 60% left");
+});
+
 test("supports Claude Code rate_limits schema (used_percentage and ISO resets_at)", () => {
-  const futureIso = new Date(Date.now() + 3665 * 1000).toISOString();
+  const nowMs = Date.parse("2026-12-05T16:30:00.000Z");
+  const futureIso = new Date(nowMs + 3665 * 1000).toISOString();
   const payload = {
     model: { display_name: "Claude Sonnet" },
     context_window: { total_input_tokens: 5000, total_output_tokens: 2000, context_window_size: 200000, used_percentage: 10, current_usage: null },
@@ -475,7 +733,7 @@ test("supports Claude Code rate_limits schema (used_percentage and ISO resets_at
   };
 
   assert.equal(
-    renderStatusline(payload, { noColor: true }),
+    renderStatusline(payload, { noColor: true, now: nowMs }),
     "Model: Claude Sonnet | Ctx: 20.0k | Total: 7.0k | Cost: $0.12 | 5h: 75% left (resets in 1h 01m) | Weekly: 60% left",
   );
 });
@@ -506,11 +764,7 @@ test("parses Antigravity SQLite DBs with cache reads, placeholder resolution, de
     assert.equal(parseAntigravityDbCost(dbPath, null, pricingOpts).toFixed(2), "1.20");
     assert.equal(getAntigravitySessionCost("conv-1", { roots: { antigravity: [root] }, ...pricingOpts }).toFixed(2), "1.20");
 
-    const now = new Date();
-    const bounds = {
-      start: new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(),
-      end: new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime(),
-    };
+    const bounds = getLocalDayBounds(new Date());
     assert.equal(parseAntigravityDbCost(dbPath, bounds, pricingOpts).toFixed(2), "0.60");
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -523,10 +777,7 @@ test("parses Claude Code and Codex JSONLs with streaming dedup, mixed record pre
   try {
     const now = new Date();
     const todayIso = now.toISOString();
-    const bounds = {
-      start: new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(),
-      end: new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime(),
-    };
+    const bounds = getLocalDayBounds(now);
 
     const claudeFile = join(root, "claude.jsonl");
     writeFileSync(
@@ -630,6 +881,238 @@ test("parses Claude Code and Codex JSONLs with streaming dedup, mixed record pre
   }
 });
 
+test("extracts prompt-cache activity timestamps and TTL tiers across Antigravity, Claude Code, and Codex", () => {
+  const root = mkdtempSync(join(tmpdir(), "agy-statusline-cache-state-"));
+  const pricingOpts = { pricingMap: SAMPLE_PRICING_MAP };
+  try {
+    const t1 = "2026-12-05T16:20:00.000Z";
+    const t2 = "2026-12-05T16:28:00.000Z";
+    const t3 = "2026-12-05T16:29:30.000Z";
+
+    const agDir = join(root, ".gemini", "antigravity-cli", "conversations");
+    const dbPath = join(agDir, "conv-cache.db");
+    createAntigravityDb(dbPath, [
+      { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, responseId: "r1", createdAt: t1 },
+      { model: "gemini-4-neon", inputTokens: 20_000, outputTokens: 5_000, cacheReadTokens: 100_000, responseId: "r2", createdAt: t2 },
+    ]);
+    const parsedDb = parseAntigravityDb(dbPath, null, pricingOpts);
+    assert.equal(parsedDb.lastActivityMs, Date.parse(t2));
+    assert.equal(
+      resolveSessionCacheState({ conversation_id: "conv-cache" }, { homeDir: root, ...pricingOpts }).lastActivityMs,
+      Date.parse(t2),
+    );
+    assert.deepEqual(
+      resolveSessionCacheState({ transcript_path: dbPath }, pricingOpts),
+      { lastActivityMs: Date.parse(t2), ttlSeconds: null },
+    );
+
+    // Claude Code JSONL: deduplicates streaming chunks, ignores <synthetic> & zero-token stubs, preserves 1h tier across cache-read turns
+    const claudeDir = join(root, ".claude", "projects", "proj-b");
+    mkdirSync(claudeDir, { recursive: true });
+    const claudePath = join(claudeDir, "sess-1h.jsonl");
+    writeFileSync(
+      claudePath,
+      [
+        JSON.stringify({
+          type: "assistant",
+          timestamp: t1,
+          message: {
+            id: "msg_1",
+            model: "claude-sonnet-4-6",
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 500,
+              cache_creation_input_tokens: 50000,
+              cache_creation: { ephemeral_1h_input_tokens: 50000, ephemeral_5m_input_tokens: 0 },
+            },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: t2,
+          message: {
+            id: "msg_2",
+            model: "claude-sonnet-4-6",
+            usage: { input_tokens: 500, output_tokens: 200, cache_read_input_tokens: 50000 },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: t3,
+          message: {
+            id: "msg_syn",
+            model: "<synthetic>",
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: t3,
+          message: {
+            id: "msg_aborted",
+            model: "claude-sonnet-4-6",
+            usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+          },
+        }),
+      ].join("\n"),
+    );
+    assert.deepEqual(parseClaudeJsonlCacheState(claudePath), {
+      lastActivityMs: Date.parse(t2),
+      ttlSeconds: ONE_HOUR_CACHE_TTL_SECONDS,
+    });
+    assert.deepEqual(resolveSessionCacheState({ transcript_path: claudePath }), {
+      lastActivityMs: Date.parse(t2),
+      ttlSeconds: ONE_HOUR_CACHE_TTL_SECONDS,
+    });
+    assert.deepEqual(resolveSessionCacheState({ session_id: "sess-1h" }, { homeDir: root }), {
+      lastActivityMs: Date.parse(t2),
+      ttlSeconds: ONE_HOUR_CACHE_TTL_SECONDS,
+    });
+
+    // Subsequent standard 5m cache write without `cache_creation` breakdown resets 1h tier back to 5m
+    const claudeDowngradedPath = join(claudeDir, "sess-downgrade.jsonl");
+    writeFileSync(
+      claudeDowngradedPath,
+      [
+        JSON.stringify({
+          type: "assistant",
+          timestamp: t1,
+          message: {
+            id: "msg_1h",
+            model: "claude-sonnet-4-6",
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 500,
+              cache_creation_input_tokens: 50000,
+              cache_creation: { ephemeral_1h_input_tokens: 50000, ephemeral_5m_input_tokens: 0 },
+            },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: t3,
+          message: {
+            id: "msg_5m_plain",
+            model: "claude-sonnet-4-6",
+            usage: { input_tokens: 500, output_tokens: 200, cache_creation_input_tokens: 20000 },
+          },
+        }),
+      ].join("\n"),
+    );
+    assert.deepEqual(parseClaudeJsonlCacheState(claudeDowngradedPath), {
+      lastActivityMs: Date.parse(t3),
+      ttlSeconds: DEFAULT_CACHE_TTL_SECONDS,
+    });
+
+    // Codex JSONL: ignores zero-token initial events & duplicate cumulative counts, and prefers token_usage_record
+    const codexDir = join(root, ".codex", "sessions", "2026");
+    mkdirSync(codexDir, { recursive: true });
+    const codexEmptyPath = join(codexDir, "rollout-empty.jsonl");
+    writeFileSync(
+      codexEmptyPath,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: t1,
+        payload: {
+          type: "token_count",
+          info: {
+            total_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+            last_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 },
+          },
+        },
+      }),
+    );
+    assert.equal(parseCodexJsonlCacheState(codexEmptyPath), null);
+
+    const codexPath = join(codexDir, "rollout-2026-codex-sess-42.jsonl");
+    writeFileSync(
+      codexPath,
+      [
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: t2,
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: { input_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 5_000, total_tokens: 105_000 },
+              last_token_usage: { input_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 5_000 },
+            },
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: t3,
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: { input_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 5_000, total_tokens: 105_000 },
+              last_token_usage: { input_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 5_000 },
+            },
+          },
+        }),
+      ].join("\n"),
+    );
+    assert.deepEqual(parseCodexJsonlCacheState(codexPath), {
+      lastActivityMs: Date.parse(t2),
+      ttlSeconds: null,
+    });
+    assert.deepEqual(resolveSessionCacheState({ session_id: "codex-sess-42" }, { homeDir: root }), {
+      lastActivityMs: Date.parse(t2),
+      ttlSeconds: null,
+    });
+
+    const codexRecordPath = join(codexDir, "rollout-record.jsonl");
+    writeFileSync(
+      codexRecordPath,
+      [
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: t3,
+          payload: {
+            type: "token_count",
+            info: { last_token_usage: { input_tokens: 10_000, output_tokens: 500 } },
+          },
+        }),
+        JSON.stringify({
+          type: "token_usage_record",
+          timestamp: t2,
+          payload: { response_id: "resp_1", usage: { input_tokens: 10_000, cached_input_tokens: 5_000, output_tokens: 500 } },
+        }),
+      ].join("\n"),
+    );
+    assert.deepEqual(parseCodexJsonlCacheState(codexRecordPath), {
+      lastActivityMs: Date.parse(t2),
+      ttlSeconds: null,
+    });
+
+    const cacheOnly = resolveLocalSessionData(
+      { transcript_path: claudePath },
+      { homeDir: root, includeCosts: false, includeCacheState: true },
+    );
+    assert.deepEqual(cacheOnly, {
+      sessionCostUsd: null,
+      todayCostUsd: null,
+      cacheState: { lastActivityMs: Date.parse(t2), ttlSeconds: ONE_HOUR_CACHE_TTL_SECONDS },
+    });
+
+    // Empty Antigravity DB with matching ID does not fall through to Claude/Codex transcripts
+    createAntigravityDb(join(agDir, "sess-1h.db"), []);
+    const emptyAg = resolveLocalSessionData(
+      { session_id: "sess-1h" },
+      { homeDir: root, includeCosts: false, includeCacheState: true },
+    );
+    assert.equal(emptyAg.cacheState, null);
+
+    // Explicit transcript_path that does not exist yet on turn 0 returns null without scanning session directories
+    assert.equal(
+      resolveSessionCacheState({ session_id: "codex-sess-42", transcript_path: join(claudeDir, "not-created-yet.jsonl") }, { homeDir: root }),
+      null,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("CLI binary resolves local Antigravity session + daily totals, supports flags, and handles invalid stdin safely", () => {
   const fakeHome = mkdtempSync(join(tmpdir(), "agy-statusline-home-"));
   const baseEnv = {
@@ -679,7 +1162,7 @@ test("CLI binary resolves local Antigravity session + daily totals, supports fla
           "gemini-weekly": { remaining_fraction: 0.6, reset_in_seconds: 86400 },
         },
       }),
-      env: baseEnv,
+      env: { ...baseEnv, AGENT_STATUSLINE_NO_LOCAL_COSTS: "0" },
       encoding: "utf8",
     });
     assert.equal(
@@ -700,7 +1183,81 @@ test("CLI binary resolves local Antigravity session + daily totals, supports fla
       env: { ...baseEnv, GEMINI_API_KEY: "test-key" },
       encoding: "utf8",
     });
-    assert.equal(agyApiKeyOut.trim(), "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.60 ($1.13 today)");
+    assert.match(
+      agyApiKeyOut.trim(),
+      /^Model: Gemini 4 Neon \(High\) \| Ctx: 0 \| Total: 110\.0k \| Cost: \$0\.60 \(\$1\.13 today\) \| Cache: (?:5m 00s|4m \d\ds) left$/,
+    );
+
+    const agyCacheOffOut = execFileSync("node", [BIN], {
+      input: JSON.stringify({
+        conversation_id: "active-conv",
+        model: { display_name: "Gemini 4 Neon (High)" },
+        context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
+        quota: { "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 } },
+      }),
+      env: { ...baseEnv, GEMINI_API_KEY: "test-key", AGENT_STATUSLINE_CACHE_TTL: "off" },
+      encoding: "utf8",
+    });
+    assert.equal(
+      agyCacheOffOut.trim(),
+      "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.60 ($1.13 today)",
+    );
+
+    const coldConvIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    createAntigravityDb(join(agDir, "cold-conv.db"), [
+      { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, responseId: "r-cold", createdAt: coldConvIso },
+    ]);
+    const agyColdOut = execFileSync("node", [BIN], {
+      input: JSON.stringify({
+        conversation_id: "cold-conv",
+        model: { display_name: "Gemini 4 Neon (High)" },
+        context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
+        quota: { "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 } },
+      }),
+      env: { ...baseEnv, GEMINI_API_KEY: "test-key", AGENT_STATUSLINE_NO_LOCAL_COSTS: "1" },
+      encoding: "utf8",
+    });
+    assert.equal(
+      agyColdOut.trim(),
+      "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.45 | Cache: cold",
+    );
+
+    // Claude Code API-key session with transcript_path resolves cache TTL from transcript
+    const claudeTranscript = join(fakeHome, ".claude", "projects", "demo", "claude-api.jsonl");
+    mkdirSync(dirname(claudeTranscript), { recursive: true });
+    writeFileSync(
+      claudeTranscript,
+      JSON.stringify({
+        type: "assistant",
+        timestamp: new Date(Date.now() - 120_000).toISOString(),
+        message: {
+          id: "msg_api_1",
+          model: "claude-sonnet-4-6",
+          usage: {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_creation_input_tokens: 10000,
+            cache_creation: { ephemeral_5m_input_tokens: 10000, ephemeral_1h_input_tokens: 0 },
+          },
+        },
+      }),
+    );
+    const claudeApiOut = execFileSync("node", [BIN], {
+      input: JSON.stringify({
+        session_id: "claude-api",
+        transcript_path: claudeTranscript,
+        model: { id: "claude-sonnet-4-6", display_name: "Claude Sonnet" },
+        context_window: { total_input_tokens: 11000, total_output_tokens: 200, current_usage: null },
+        cost: { total_cost_usd: 0.05 },
+        rate_limits: { five_hour: { used_percentage: 25 }, seven_day: { used_percentage: 40 } },
+      }),
+      env: { ...baseEnv, ANTHROPIC_API_KEY: "sk-ant-test", AGENT_STATUSLINE_NO_LOCAL_COSTS: "1" },
+      encoding: "utf8",
+    });
+    assert.match(
+      claudeApiOut.trim(),
+      /^Model: Claude Sonnet \| Ctx: 0 \| Total: 11\.2k \| Cost: \$0\.05 \| Cache: (?:3m 00s|2m \d\ds) left$/,
+    );
 
     const empty = execFileSync("node", [BIN], { input: "", env: baseEnv, encoding: "utf8" });
     assert.equal(empty, "");
