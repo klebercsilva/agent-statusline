@@ -36,6 +36,21 @@ export function formatDuration(seconds) {
   return `${Math.max(1, mins)}m`;
 }
 
+function resolveResetSeconds(bucket) {
+  if (typeof bucket.reset_in_seconds === "number" && Number.isFinite(bucket.reset_in_seconds)) {
+    return bucket.reset_in_seconds;
+  }
+  if (typeof bucket.resets_at === "number" && Number.isFinite(bucket.resets_at)) {
+    const targetSec = bucket.resets_at > 1e12 ? bucket.resets_at / 1000 : bucket.resets_at;
+    return Math.max(0, Math.floor(targetSec - Date.now() / 1000));
+  }
+  if (typeof bucket.resets_at === "string") {
+    const parsedMs = Date.parse(bucket.resets_at);
+    if (!Number.isNaN(parsedMs)) return Math.max(0, Math.floor((parsedMs - Date.now()) / 1000));
+  }
+  return null;
+}
+
 function normalizeBucket(bucket) {
   if (!bucket || typeof bucket !== "object") return null;
   let remainingFraction = null;
@@ -48,11 +63,7 @@ function normalizeBucket(bucket) {
   }
   if (remainingFraction === null) return null;
 
-  let resetInSeconds = typeof bucket.reset_in_seconds === "number" ? bucket.reset_in_seconds : null;
-  if (resetInSeconds === null && typeof bucket.resets_at === "number") {
-    resetInSeconds = Math.max(0, Math.floor(bucket.resets_at - Date.now() / 1000));
-  }
-  return { remaining_fraction: remainingFraction, reset_in_seconds: resetInSeconds };
+  return { remaining_fraction: remainingFraction, reset_in_seconds: resolveResetSeconds(bucket) };
 }
 
 export function findQuotaBucket(quotas, preferredKeys, fallbackRe) {
@@ -69,12 +80,28 @@ export function findQuotaBucket(quotas, preferredKeys, fallbackRe) {
   return hit ? hit[1] : null;
 }
 
-const NON_SUBSCRIPTION_MODE_RE = /^(?:api(?:[-_]?key)?|metered|payg|pay[-_]?as[-_]?you[-_]?go|credits?|bedrock|vertex(?:[-_]?ai)?|foundry|azure|openrouter|none)$/i;
-const METERED_ROUTE_RE = /(?:^|\/)(?:bedrock|vertex(?:[-_]?ai)?|foundry|azure|openrouter)(?:\/|$)|^arn:aws:bedrock:/i;
+const NON_SUBSCRIPTION_MODE_RE =
+  /^(?:api(?:[-_]?key)?|metered|payg|pay[-_]?as[-_]?you[-_]?go|credits?|bedrock|vertex(?:[-_]?ai)?|foundry|azure(?:[-_]?ai)?|openrouter|litellm(?:[-_]?proxy)?|omniroute|proxy|none)$/i;
+const METERED_ROUTE_RE =
+  /(?:^|[/:])(?:bedrock|vertex(?:[-_]?ai)?|foundry|azure(?:[-_]?ai)?|openrouter|litellm(?:[-_]?proxy)?|omniroute)(?:[/:]|$)|^arn:aws:bedrock:|^(?:(?:us|eu|apac|au|ca|jp|global)\.)?anthropic\./i;
+const ANTHROPIC_HOST_RE = /^(?:api\.)?anthropic\.com$/i;
+const OPENAI_HOST_RE = /^(?:api\.)?openai\.com$/i;
+const GEMINI_HOST_RE = /^(?:generativelanguage\.)?googleapis\.com$/i;
+const hasEnvValue = (v) => Boolean(String(v ?? "").trim());
 const isTruthyEnv = (v) => /^(?:1|true|yes)$/i.test(String(v ?? "").trim());
 const isFalsyEnv = (v) => /^(?:0|false|no)$/i.test(String(v ?? "").trim());
 
-/** Determine whether the current session is subscription-backed (as opposed to API key / metered cloud billing). */
+function isCustomBaseUrl(rawUrl, officialHostRe) {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) return false;
+  try {
+    return !officialHostRe.test(new URL(trimmed).hostname);
+  } catch {
+    return true;
+  }
+}
+
+/** Determine whether the current session is subscription-backed (as opposed to API key, LiteLLM proxy, or metered cloud billing). */
 export function isSubscriptionSession(data, options = {}) {
   if (typeof options.isSubscription === "boolean") return options.isSubscription;
 
@@ -84,6 +111,7 @@ export function isSubscriptionSession(data, options = {}) {
     if (isFalsyEnv(env.AGENT_STATUSLINE_SUBSCRIPTION)) return false;
   }
 
+  if (data?.is_subscription === true || data?.subscription === true) return true;
   if (data?.is_subscription === false || data?.subscription === false) return false;
 
   const modeFields = [
@@ -99,7 +127,14 @@ export function isSubscriptionSession(data, options = {}) {
   }
 
   const modelId = typeof data?.model === "string" ? data.model : data?.model?.id || data?.model?.display_name || "";
-  const routeFields = [data?.api_provider, data?.route, modelId];
+  const routeFields = [
+    data?.api_provider,
+    data?.model_provider,
+    data?.provider,
+    data?.route,
+    typeof data?.model === "string" ? data.model : data?.model?.id,
+    typeof data?.model === "object" ? data.model?.display_name : undefined,
+  ];
   if (routeFields.some((v) => typeof v === "string" && METERED_ROUTE_RE.test(v.trim()))) {
     return false;
   }
@@ -109,14 +144,34 @@ export function isSubscriptionSession(data, options = {}) {
       isTruthyEnv(env.CLAUDE_CODE_USE_BEDROCK) ||
       isTruthyEnv(env.CLAUDE_CODE_USE_VERTEX) ||
       isTruthyEnv(env.CLAUDE_CODE_USE_FOUNDRY) ||
-      isTruthyEnv(env.GOOGLE_GENAI_USE_VERTEXAI)
+      isTruthyEnv(env.GOOGLE_GENAI_USE_VERTEXAI) ||
+      hasEnvValue(env.LITELLM_API_KEY) ||
+      hasEnvValue(env.LITELLM_BASE_URL)
     ) {
       return false;
     }
+
     const lowerModel = modelId.toLowerCase();
-    if (/claude|opus|sonnet|haiku/.test(lowerModel) && env.ANTHROPIC_API_KEY) return false;
-    if (/gemini/.test(lowerModel) && (env.GEMINI_API_KEY || env.GOOGLE_API_KEY)) return false;
-    if (/codex|gpt|^o[134]/.test(lowerModel) && env.OPENAI_API_KEY) return false;
+    const isClaude = /claude|opus|sonnet|haiku/.test(lowerModel);
+    const isGemini = /gemini/.test(lowerModel);
+    const isOpenAI = /codex|gpt|(?:^|\/)o[134](?:\b|-)/.test(lowerModel);
+    const isOther = !isClaude && !isGemini && !isOpenAI;
+
+    if (isClaude || isOther) {
+      if (hasEnvValue(env.ANTHROPIC_API_KEY) || hasEnvValue(env.ANTHROPIC_AUTH_TOKEN) || isCustomBaseUrl(env.ANTHROPIC_BASE_URL, ANTHROPIC_HOST_RE)) {
+        return false;
+      }
+    }
+    if (isGemini) {
+      if (hasEnvValue(env.GEMINI_API_KEY) || hasEnvValue(env.GOOGLE_API_KEY) || isCustomBaseUrl(env.GOOGLE_GEMINI_BASE_URL, GEMINI_HOST_RE)) {
+        return false;
+      }
+    }
+    if (isOpenAI || isOther) {
+      if (hasEnvValue(env.OPENAI_API_KEY) || isCustomBaseUrl(env.OPENAI_BASE_URL, OPENAI_HOST_RE)) {
+        return false;
+      }
+    }
   }
 
   return true;
@@ -126,9 +181,11 @@ export function renderStatusline(data, options = {}) {
   if (!data || typeof data !== "object") return "";
   const noColor = Boolean(options.noColor);
   const parts = [];
+  const rawModelId = typeof data.model === "string" ? null : data.model?.id;
   const modelName = typeof data.model === "string"
     ? data.model
-    : data.model?.display_name || data.model?.id || null;
+    : data.model?.display_name || rawModelId || null;
+  const pricingModel = (rawModelId && !/^MODEL_PLACEHOLDER_/i.test(rawModelId) ? rawModelId : modelName) ?? rawModelId;
   const isGemini = /gemini/i.test(modelName ?? "");
 
   // 1. Model (cyan)
@@ -154,19 +211,19 @@ export function renderStatusline(data, options = {}) {
 
   // 4. Session + daily cost (green) — exact from CLI or local session DB, else token-based estimate
   const exactUsd = data.cost?.total_usd ?? data.cost?.total_cost_usd;
-  const localSessionUsd = typeof options.sessionCostUsd === "number" && Number.isFinite(options.sessionCostUsd)
+  const localSessionUsd = typeof options.sessionCostUsd === "number" && Number.isFinite(options.sessionCostUsd) && options.sessionCostUsd >= 0
     ? options.sessionCostUsd
     : null;
   const fallbackUsd = cw
-    ? calculateUsageCost(modelName, {
+    ? calculateUsageCost(pricingModel, {
         inputTokens: totalIn,
         outputTokens: totalOut,
         cacheWriteTokens: cw.total_cache_creation_input_tokens ?? 0,
         cacheReadTokens: cw.total_cache_read_input_tokens ?? 0,
-      })
+      }, options)
     : null;
-  const usd = typeof exactUsd === "number" && Number.isFinite(exactUsd) ? exactUsd : localSessionUsd ?? fallbackUsd;
-  const rawTodayUsd = typeof options.todayCostUsd === "number" && Number.isFinite(options.todayCostUsd)
+  const usd = typeof exactUsd === "number" && Number.isFinite(exactUsd) && exactUsd >= 0 ? exactUsd : localSessionUsd ?? fallbackUsd;
+  const rawTodayUsd = typeof options.todayCostUsd === "number" && Number.isFinite(options.todayCostUsd) && options.todayCostUsd >= 0
     ? options.todayCostUsd
     : null;
   const todayUsd = rawTodayUsd !== null && usd !== null ? Math.max(rawTodayUsd, usd) : rawTodayUsd;

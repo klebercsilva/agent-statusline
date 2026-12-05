@@ -1,7 +1,66 @@
-// Model pricing (USD per 1M tokens) aligned with LiteLLM / CodeBurn rates.
-// Each entry provides { in, out, cacheWrite, cacheRead }.
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 
-const MODEL_PRICING_RULES = Object.freeze([
+export const LITELLM_PRICING_URL =
+  "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+
+const ONE_MILLION = 1_000_000;
+const ONE_HOUR_CACHE_MULTIPLIER = 1.6;
+const MAX_PER_TOKEN_USD = 1; // Sanity cap against malformed upstream rates.
+const DEFAULT_FETCH_TIMEOUT_MS = 4000;
+export const REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+
+const MAKER_PREFIXES = new Set([
+  "anthropic",
+  "openai",
+  "gemini",
+  "deepseek",
+  "xai",
+  "x-ai",
+  "mistral",
+  "moonshot",
+  "zai",
+  "z-ai",
+  "minimax",
+  "dashscope",
+  "meta_llama",
+  "xiaomi_mimo",
+  "cohere",
+  "perplexity",
+  "ai21",
+]);
+
+const EXCLUDED_MODES = new Set([
+  "embedding",
+  "image_generation",
+  "image_edit",
+  "audio_transcription",
+  "audio_speech",
+  "rerank",
+  "moderation",
+  "video_generation",
+  "ocr",
+  "vector_store",
+]);
+
+const EXCLUDED_NAME_RE =
+  /(?:^|\/)ft:|:batch$|embed|whisper|tts|dall-e|imagen|audio|speech|rerank|moderation|transcribe|video|veo|sora|lyria|realtime|image-generation|search-preview/i;
+
+const COLON_ROUTER_PREFIX_RE = /^(?:omniroute|litellm_proxy|openrouter|bedrock|vertex_ai|vertex|azure_ai|azure):/i;
+const BEDROCK_VENDOR_PREFIX_RE = /^(?:(?:us|eu|apac|au|ca|jp|global)\.)?(?:anthropic|amazon|meta|mistral|deepseek|cohere)\./i;
+const TRAILING_TAG_RE = /:(?:thinking|beta|extended|nitro|exacto)$/i;
+const BEDROCK_VERSION_SUFFIX_RE = /(?:-v\d+)?(?::\d+)?$/i;
+const DATE_SUFFIX_RE = /-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{4}|\d{2}-\d{2})$/;
+const EFFORT_SUFFIX_RE = /-(?:tiered-)?(?:x?high|medium|low|minimal|fast|thinking|reasoning|nothinking|agent)$/;
+const CHANNEL_SUFFIX_RE = /-(?:preview|latest|exp|experimental)$/;
+const VERSION_CONTINUATION_RE = /^\d{1,2}(?:$|[-.])/;
+const DISTINCT_VARIANT_RE =
+  /(?:^|-)(?:mini|nano|lite|micro|small|large|pro|max|ultra|plus|turbo|flash|opus|sonnet|haiku|codex|live)(?:$|-)/;
+
+// Offline & internal-codename fallback rules evaluated only when the LiteLLM cache misses.
+const FALLBACK_RULES = Object.freeze([
   // Gemini 4
   [/gemini[- ]?4[- ]?(?:carbon|argon)|\b(?:carbon|argon)\b/i, Object.freeze({ in: 4.0, out: 20.0, cacheWrite: 4.0, cacheRead: 0.2 })],
   [/gemini[- ]?4[- ]?neon|\bneon\b/i, Object.freeze({ in: 3.0, out: 15.0, cacheWrite: 3.0, cacheRead: 0.15 })],
@@ -17,12 +76,10 @@ const MODEL_PRICING_RULES = Object.freeze([
   [/gemini[- ]?2\.5[- ]?pro/i, Object.freeze({ in: 1.25, out: 10.0, cacheWrite: 1.25, cacheRead: 0.125 })],
   [/gemini[- ]?2\.5[- ]?flash/i, Object.freeze({ in: 0.3, out: 2.5, cacheWrite: 0.3, cacheRead: 0.03 })],
 
-  // Claude 5.5
+  // Claude 5.5 & 4.x
   [/opus[- ]?5[-.]5|5[-.]5[- ]?opus/i, Object.freeze({ in: 4.0, out: 20.0, cacheWrite: 5.0, cacheRead: 0.2 })],
   [/sonnet[- ]?5[-.]5|5[-.]5[- ]?sonnet/i, Object.freeze({ in: 2.0, out: 10.0, cacheWrite: 2.5, cacheRead: 0.1 })],
   [/haiku[- ]?5[-.]5|5[-.]5[- ]?haiku/i, Object.freeze({ in: 0.1, out: 0.5, cacheWrite: 0.125, cacheRead: 0.01 })],
-
-  // Claude 4.x / default Claude families
   [/opus/i, Object.freeze({ in: 5.0, out: 25.0, cacheWrite: 6.25, cacheRead: 0.5 })],
   [/sonnet/i, Object.freeze({ in: 3.0, out: 15.0, cacheWrite: 3.75, cacheRead: 0.3 })],
   [/haiku/i, Object.freeze({ in: 1.0, out: 5.0, cacheWrite: 1.25, cacheRead: 0.1 })],
@@ -35,30 +92,336 @@ const MODEL_PRICING_RULES = Object.freeze([
   [/gpt[- ]?5\.4[- ]?nano/i, Object.freeze({ in: 0.2, out: 1.25, cacheWrite: 0.2, cacheRead: 0.02 })],
   [/gpt[- ]?5\.4/i, Object.freeze({ in: 2.5, out: 15.0, cacheWrite: 2.5, cacheRead: 0.25 })],
   [/gpt[- ]?5\.3[- ]?codex/i, Object.freeze({ in: 1.75, out: 14.0, cacheWrite: 1.75, cacheRead: 0.175 })],
-  [/\b(flash|lite|mini)\b/i, Object.freeze({ in: 0.3, out: 2.5, cacheWrite: 0.3, cacheRead: 0.03 })],
-  [/codex|gpt|^o[134]/i, Object.freeze({ in: 2.5, out: 10.0, cacheWrite: 2.5, cacheRead: 0.25 })],
+  [/\b(?:flash|lite|mini|nano)\b/i, Object.freeze({ in: 0.5, out: 3.0, cacheWrite: 0.5, cacheRead: 0.05 })],
+  [/codex|gpt|(?:^|\/)o[134](?:\b|-)/i, Object.freeze({ in: 2.5, out: 15.0, cacheWrite: 2.5, cacheRead: 0.25 })],
 ]);
 
 const DEFAULT_RATES = Object.freeze({ in: 2.0, out: 12.0, cacheWrite: 2.0, cacheRead: 0.2 });
-const ONE_HOUR_CACHE_MULTIPLIER = 1.6;
-const ONE_MILLION = 1_000_000;
 
+const roundRate = (usdPerMillion) => Math.round(usdPerMillion * 1e6) / 1e6;
 const safeTokens = (n) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0);
+const nonEmptyStr = (v) => (typeof v === "string" && v.trim() ? v.trim() : "");
+const isValidTuple = (t) =>
+  Array.isArray(t) &&
+  typeof t[0] === "number" &&
+  Number.isFinite(t[0]) &&
+  t[0] >= 0 &&
+  typeof t[1] === "number" &&
+  Number.isFinite(t[1]) &&
+  t[1] >= 0;
 
-/** Resolve per-1M-token USD rates for a model id or display name. */
-export function modelRates(modelName) {
-  const m = String(modelName ?? "").trim();
-  if (!m) return DEFAULT_RATES;
-  for (const [pattern, rates] of MODEL_PRICING_RULES) {
-    if (pattern.test(m)) return rates;
+function safePerMillion(perToken) {
+  if (typeof perToken !== "number" || !Number.isFinite(perToken) || perToken < 0 || perToken > MAX_PER_TOKEN_USD) {
+    return null;
+  }
+  return roundRate(perToken * ONE_MILLION);
+}
+
+/** Resolve the local cache file path for stripped LiteLLM pricing data. */
+export function getPricingCachePath(options = {}) {
+  if (options.cachePath) return options.cachePath;
+  const env = options.env ?? process.env;
+  const cacheBase =
+    nonEmptyStr(options.cacheDir) ||
+    (nonEmptyStr(options.homeDir)
+      ? join(options.homeDir.trim(), ".cache")
+      : nonEmptyStr(env?.XDG_CACHE_HOME) || join(homedir(), ".cache"));
+  return join(cacheBase, "agent-statusline", "litellm-pricing.json");
+}
+
+function isMakerRow(key) {
+  const parts = key.split("/");
+  return parts.length === 2 && MAKER_PREFIXES.has(parts[0].toLowerCase());
+}
+
+function mergeTuple(preferred, fallback) {
+  if (!fallback || preferred[0] !== fallback[0] || preferred[1] !== fallback[1]) return preferred;
+  return [preferred[0], preferred[1], preferred[2] ?? fallback[2], preferred[3] ?? fallback[3]];
+}
+
+/**
+ * Strip raw LiteLLM `model_prices_and_context_window.json` down to compact
+ * `{ [bareModelId]: [in, out, cacheWrite, cacheRead] }` (USD per 1M tokens).
+ * Drops non-chat modalities, batch/zero-cost stubs, metadata, and reseller duplicates.
+ */
+export function stripLiteLLMData(raw) {
+  if (!raw || typeof raw !== "object") return {};
+
+  const parsed = [];
+  for (const [key, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== "object" || key === "sample_spec") continue;
+    if (typeof entry.mode === "string" && EXCLUDED_MODES.has(entry.mode.toLowerCase())) continue;
+    if (EXCLUDED_NAME_RE.test(key)) continue;
+
+    const input = safePerMillion(entry.input_cost_per_token);
+    const output = safePerMillion(entry.output_cost_per_token);
+    if (input === null || output === null || (input === 0 && output === 0)) continue;
+
+    const cacheWrite = safePerMillion(entry.cache_creation_input_token_cost);
+    const cacheRead = safePerMillion(entry.cache_read_input_token_cost);
+    parsed.push([key, [input, output, cacheWrite, cacheRead]]);
+  }
+
+  // Prefer direct bare keys, then first-party maker rows, then reseller rows.
+  const direct = new Map();
+  const maker = new Map();
+  const reseller = new Map();
+
+  for (const [key, tuple] of parsed) {
+    const slashIdx = key.lastIndexOf("/");
+    if (slashIdx === -1) {
+      const lower = key.toLowerCase();
+      if (!direct.has(lower)) direct.set(lower, tuple);
+      continue;
+    }
+    const bare = key.slice(slashIdx + 1).toLowerCase();
+    if (!bare) continue;
+    if (isMakerRow(key)) {
+      if (!maker.has(bare)) maker.set(bare, tuple);
+    } else if (!reseller.has(bare)) {
+      reseller.set(bare, tuple);
+    }
+  }
+
+  const merged = new Map(reseller);
+  for (const [k, v] of maker) merged.set(k, mergeTuple(v, merged.get(k)));
+  for (const [k, v] of direct) merged.set(k, mergeTuple(v, merged.get(k)));
+
+  return Object.fromEntries([...merged.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+function writeJsonAtomic(filePath, value) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Best-effort cleanup.
+    }
+    throw err;
+  }
+}
+
+function persistAttemptCooldown(cachePath, existing, now) {
+  try {
+    writeJsonAtomic(cachePath, {
+      etag: existing?.etag ?? null,
+      checkedAt: now,
+      updatedAt: existing?.updatedAt ?? null,
+      models: existing?.models ?? {},
+    });
+    clearMemoizedCache();
+  } catch {
+    // Ignore read-only filesystem errors on best-effort cooldown persistence.
+  }
+}
+
+/** Read the local stripped pricing cache if present and structurally valid. */
+export function readPricingCache(options = {}) {
+  const cachePath = getPricingCachePath(options);
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
+    if (parsed && typeof parsed === "object" && parsed.models && typeof parsed.models === "object" && !Array.isArray(parsed.models)) {
+      return parsed;
+    }
+  } catch {
+    // Missing or unreadable cache.
+  }
+  return null;
+}
+
+/**
+ * Fetch LiteLLM pricing JSON using conditional ETag (`If-None-Match`), strip
+ * unneeded fields/models, and update `updatedAt` only when stripped rates differ.
+ */
+export async function refreshPricingCache(options = {}) {
+  const cachePath = getPricingCachePath(options);
+  const url = options.url ?? LITELLM_PRICING_URL;
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const now = options.now ?? Date.now();
+  if (typeof fetchImpl !== "function") return { status: "unavailable", count: 0 };
+
+  const existing = readPricingCache({ cachePath });
+  const existingCount = existing ? Object.keys(existing.models).length : 0;
+  const headers = { Accept: "application/json" };
+  if (existing?.etag && existingCount > 0) headers["If-None-Match"] = existing.etag;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+
+  try {
+    const res = await fetchImpl(url, { headers, signal: controller.signal });
+    if (res.status === 304 && existing && existingCount > 0) {
+      writeJsonAtomic(cachePath, { ...existing, checkedAt: now });
+      clearMemoizedCache();
+      return { status: "unchanged", count: existingCount };
+    }
+    if (!res.ok) {
+      persistAttemptCooldown(cachePath, existing, now);
+      return { status: "error", code: res.status, count: 0 };
+    }
+
+    const raw = await res.json();
+    const models = stripLiteLLMData(raw);
+    const count = Object.keys(models).length;
+    if (count === 0) {
+      persistAttemptCooldown(cachePath, existing, now);
+      return { status: "error", count: 0 };
+    }
+
+    const etag = res.headers?.get?.("etag") ?? existing?.etag ?? null;
+    const unchanged = existingCount > 0 && JSON.stringify(existing.models) === JSON.stringify(models);
+    writeJsonAtomic(cachePath, {
+      etag,
+      checkedAt: now,
+      updatedAt: unchanged ? (existing.updatedAt ?? now) : now,
+      models,
+    });
+    clearMemoizedCache();
+    return { status: unchanged ? "unchanged" : "updated", count };
+  } catch {
+    persistAttemptCooldown(cachePath, existing, now);
+    return { status: "error", count: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// --- In-memory memoized lookup index ---
+
+let memoPath = null;
+let memoModels = null;
+let memoSortedKeys = null;
+const pricingMapKeysCache = new WeakMap();
+
+export function clearMemoizedCache() {
+  memoPath = null;
+  memoModels = null;
+  memoSortedKeys = null;
+}
+
+function getLookupIndex(options = {}) {
+  if (options.pricingMap && typeof options.pricingMap === "object") {
+    let sortedKeys = pricingMapKeysCache.get(options.pricingMap);
+    if (!sortedKeys) {
+      sortedKeys = Object.keys(options.pricingMap).sort((a, b) => b.length - a.length);
+      pricingMapKeysCache.set(options.pricingMap, sortedKeys);
+    }
+    return { models: options.pricingMap, sortedKeys };
+  }
+  const cachePath = getPricingCachePath(options);
+  if (memoPath === cachePath) {
+    return { models: memoModels, sortedKeys: memoSortedKeys };
+  }
+  const cache = readPricingCache({ cachePath });
+  const keys = cache?.models ? Object.keys(cache.models) : [];
+  memoPath = cachePath;
+  memoModels = keys.length > 0 ? cache.models : null;
+  memoSortedKeys = memoModels ? keys.sort((a, b) => b.length - a.length) : null;
+  return { models: memoModels, sortedKeys: memoSortedKeys };
+}
+
+function tupleToRates(modelName, tuple) {
+  const [input, output, explicitCacheWrite, explicitCacheRead] = tuple;
+  const isAnthropic = /claude|anthropic|opus|sonnet|haiku/i.test(modelName);
+  const cw = typeof explicitCacheWrite === "number" && Number.isFinite(explicitCacheWrite) ? explicitCacheWrite : null;
+  const cr = typeof explicitCacheRead === "number" && Number.isFinite(explicitCacheRead) ? explicitCacheRead : null;
+  const cacheWrite = cw ?? (isAnthropic ? roundRate(input * 1.25) : input);
+  const cacheRead = cr ?? roundRate(input * 0.1);
+  return { in: input, out: output, cacheWrite, cacheRead };
+}
+
+function buildLookupCandidates(modelName) {
+  let cleaned = String(modelName ?? "")
+    .trim()
+    .replace(/\([^)]*\)/g, "") // Strip display suffixes like "(High)" or "(1M context)"
+    .replace(/\[[^\]]*\]/g, "") // Strip context tags like "[1m]"
+    .replace(/@.*$/, "") // Strip Vertex AI "@YYYYMMDD" tags
+    .trim();
+
+  cleaned = cleaned.replace(COLON_ROUTER_PREFIX_RE, "");
+  const slashIdx = cleaned.lastIndexOf("/");
+  if (slashIdx !== -1) cleaned = cleaned.slice(slashIdx + 1);
+
+  cleaned = cleaned
+    .replace(BEDROCK_VENDOR_PREFIX_RE, "")
+    .replace(TRAILING_TAG_RE, "")
+    .replace(BEDROCK_VERSION_SUFFIX_RE, "");
+
+  const base = cleaned
+    .toLowerCase()
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .replace(DATE_SUFFIX_RE, "");
+
+  if (!base) return [];
+
+  const candidates = new Set([base]);
+  const noEffort = base.replace(EFFORT_SUFFIX_RE, "");
+  candidates.add(noEffort);
+  for (const c of [...candidates]) {
+    candidates.add(c.replace(CHANNEL_SUFFIX_RE, ""));
+  }
+  // Handle dot vs dash version differences (e.g., "claude-sonnet-4.6" <-> "claude-sonnet-4-6").
+  for (const c of [...candidates]) {
+    candidates.add(c.replace(/(\d)\.(?=\d)/g, "$1-"));
+    candidates.add(c.replace(/(\d)-(?=\d)/g, "$1."));
+  }
+  return [...candidates].filter(Boolean);
+}
+
+function longestPrefixKey(candidate, sortedKeys) {
+  for (const key of sortedKeys) {
+    if (candidate === key) return key;
+    if (candidate.startsWith(`${key}-`)) {
+      const rest = candidate.slice(key.length + 1);
+      if (VERSION_CONTINUATION_RE.test(rest) || DISTINCT_VARIANT_RE.test(rest)) return null;
+      return key;
+    }
+  }
+  return null;
+}
+
+function lookupTuple(models, key) {
+  return Object.hasOwn(models, key) && isValidTuple(models[key]) ? models[key] : null;
+}
+
+/** Resolve per-1M-token USD rates from the local LiteLLM cache, falling back to family defaults on cache miss. */
+export function modelRates(modelName, options = {}) {
+  const raw = String(modelName ?? "").trim();
+  if (!raw) return DEFAULT_RATES;
+
+  const { models, sortedKeys } = getLookupIndex(options);
+  if (models) {
+    const candidates = buildLookupCandidates(raw);
+    for (const c of candidates) {
+      const hit = lookupTuple(models, c) ?? lookupTuple(models, `${c}-preview`) ?? lookupTuple(models, `${c}-latest`);
+      if (hit) return tupleToRates(raw, hit);
+    }
+    for (const c of candidates) {
+      const prefix = longestPrefixKey(c, sortedKeys);
+      const hit = prefix ? lookupTuple(models, prefix) : null;
+      if (hit) return tupleToRates(raw, hit);
+    }
+  }
+
+  for (const [pattern, rates] of FALLBACK_RULES) {
+    if (pattern.test(raw)) return rates;
   }
   return DEFAULT_RATES;
 }
 
 /** Calculate USD cost for a single call or aggregate usage record. */
-export function calculateUsageCost(modelName, usage) {
+export function calculateUsageCost(modelName, usage, options = {}) {
   if (!usage || typeof usage !== "object") return 0;
-  const rates = modelRates(modelName);
+  const rates = modelRates(modelName, options);
   const input = safeTokens(usage.inputTokens);
   const output = safeTokens(usage.outputTokens);
   const cacheRead = safeTokens(usage.cacheReadTokens);

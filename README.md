@@ -12,8 +12,8 @@ Fast, zero-dependency terminal statusline for CLI coding agents (`agy` / Antigra
 | `Ctx` | Bright Black | `context_window.current_usage` (or `used_percentage * context_window_size`) |
 | `Total` | Magenta | `context_window.total_input_tokens + total_output_tokens` |
 | `Cost` | Green | `cost.total_usd` / `cost.total_cost_usd` (or exact Antigravity `.db` / LiteLLM-aligned estimate) + `($X.XX today)` across Antigravity, Claude Code & Codex |
-| `5h` | Yellow (Red `< 20%`) | 5-hour quota bucket remaining % + reset countdown (omitted on non-subscription / API-key / metered sessions) |
-| `Weekly` | Bright Blue | Weekly quota bucket remaining % (omitted on non-subscription / API-key / metered sessions) |
+| `5h` | Yellow (Red `< 20%`) | 5-hour quota bucket remaining % + reset countdown (omitted on non-subscription / API-key / LiteLLM proxy / metered sessions) |
+| `Weekly` | Bright Blue | Weekly quota bucket remaining % (omitted on non-subscription / API-key / LiteLLM proxy / metered sessions) |
 
 ## Setup
 
@@ -56,6 +56,14 @@ Add to `~/.claude/settings.json`:
   }
 }
 ```
+
+## Pricing Cache
+
+Model rates are fetched automatically from LiteLLM's public `model_prices_and_context_window.json` on first use, stripped down to compact `[in, out, cacheWrite, cacheRead]` tuples for chat models (~30 KB), and cached locally at `~/.cache/agent-statusline/litellm-pricing.json`. Subsequent starts check for upstream changes in the background via HTTP `ETag` (`If-None-Match`) and update `updatedAt` / model rates only when stripped prices differ.
+
+- Refresh manually: `agent-statusline --refresh-pricing`
+- Stay strictly offline: `AGENT_STATUSLINE_NO_PRICING_REFRESH=1`
+- Disable local daily log scanning: `AGENT_STATUSLINE_NO_LOCAL_COSTS=1`
 
 ## Development & Tests
 
