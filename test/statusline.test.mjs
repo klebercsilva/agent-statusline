@@ -141,6 +141,35 @@ test("formatDuration formats minutes, hours with space, and days", () => {
   assert.equal(formatDuration(500289), "5d 18h");
 });
 
+test("Codex records from yesterday don't suppress today's token counts or their cumulative baseline", () => {
+  const bounds = getLocalDayBounds(new Date(2026, 0, 10));
+  const yesterday = new Date(bounds.start - 1000).toISOString();
+  const today = new Date(bounds.start).toISOString();
+  const count = (timestamp, tokens) => ({
+    timestamp,
+    type: "event_msg",
+    payload: {
+      model: "gpt-5.4",
+      type: "token_count",
+      info: { total_token_usage: { input_tokens: tokens, total_tokens: tokens } },
+    },
+  });
+  const entries = [
+    { timestamp: yesterday, type: "token_usage_record", payload: { response_id: "r1", usage: { input_tokens: 1000 } } },
+    count(yesterday, 1000),
+    count(today, 101_000),
+    count(today, 101_000),
+  ];
+  const root = mkdtempSync(join(tmpdir(), "statusline-day-"));
+  try {
+    const file = join(root, "rollout.jsonl");
+    writeFileSync(file, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+    assert.equal(parseCodexJsonlCost(file, bounds, new Set(), { pricingMap: SAMPLE_PRICING_MAP }), 0.25);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("formatCacheDuration and parseTtlSeconds handle seconds, minutes, hours, and invalid inputs", () => {
   assert.equal(formatCacheDuration(0), null);
   assert.equal(formatCacheDuration(-5), null);
@@ -413,14 +442,15 @@ test("renders full Antigravity CLI payload with Gemini 4 Neon pricing and today 
   assert.ok(colored.includes(`${ANSI.brightBlue}Weekly: 63% left`));
 });
 
-test("clamps today total to at least session cost when stdin is ahead of disk flush", () => {
+test("keeps the local daily total separate from lifetime session cost, including after midnight", () => {
   const payload = {
     model: { display_name: "Claude Opus 5.5" },
     context_window: { total_input_tokens: 1000, total_output_tokens: 500, current_usage: null },
     cost: { total_cost_usd: 1.25 },
   };
   const out = renderStatusline(payload, { noColor: true, todayCostUsd: 0.8 });
-  assert.equal(out, "Model: Claude Opus 5.5 | Ctx: 0 | Total: 1.5k | Cost: $1.25 ($1.25 today)");
+  assert.equal(out, "Model: Claude Opus 5.5 | Ctx: 0 | Total: 1.5k | Cost: $1.25 ($0.80 today)");
+  assert.match(renderStatusline(payload, { noColor: true, todayCostUsd: 0 }), /\(\$0\.00 today\)/);
 });
 
 test("switches 5h color to red below 20% and selects 3p buckets for Claude models", () => {
