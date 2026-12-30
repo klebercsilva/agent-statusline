@@ -168,6 +168,18 @@ test("formatCacheDuration and parseTtlSeconds handle seconds, minutes, hours, an
   assert.equal(parseTtlSeconds("invalid"), null);
 });
 
+test("local day bounds and cost lookups accept epoch milliseconds, including zero", () => {
+  for (const date of [new Date(0), new Date(2026, 2, 8, 12), new Date(2026, 10, 1, 12)]) {
+    const now = date.getTime();
+    assert.deepEqual(getLocalDayBounds(now), getLocalDayBounds(date));
+    const bounds = getLocalDayBounds(now);
+    assert.ok(bounds.start <= now && now < bounds.end);
+    assert.equal(new Date(bounds.end).getHours(), 0);
+    assert.equal(getTodayTotalCost({ now, roots: {} }), null);
+    assert.equal(resolveLocalSessionData({}, { now, roots: {} }).todayCostUsd, null);
+  }
+});
+
 test("getPricingCachePath isolates homeDir and ignores blank XDG_CACHE_HOME", () => {
   const fromBlankXdg = getPricingCachePath({ env: { XDG_CACHE_HOME: "   " } });
   assert.ok(isAbsolute(fromBlankXdg));

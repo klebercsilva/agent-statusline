@@ -36,7 +36,8 @@ function loadDatabaseSync() {
 }
 
 /** Local start/end epoch ms for the calendar day containing `now`. */
-export function getLocalDayBounds(now = new Date()) {
+export function getLocalDayBounds(value = new Date()) {
+  const now = value instanceof Date ? value : new Date(value);
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
   return { start, end };
