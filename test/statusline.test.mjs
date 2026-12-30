@@ -219,6 +219,49 @@ test("stripLiteLLMData filters non-chat/batch/ft/zero-cost entries, prefers make
   });
 });
 
+test("overlapping refreshes keep newer prices when an older fetch fails or returns stale data", async () => {
+  const root = mkdtempSync(join(tmpdir(), "statusline-refresh-"));
+  try {
+    const cachePath = join(root, "pricing.json");
+    const response = (price) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ etag: `"v${price}"` }),
+      json: async () => ({ model: { input_cost_per_token: price / 1e6, output_cost_per_token: 1e-5 } }),
+    });
+
+    const startPending = (now) => {
+      let finish;
+      const pending = new Promise((resolve) => {
+        finish = resolve;
+      });
+      return { result: refreshPricingCache({ cachePath, now, fetch: () => pending }), finish };
+    };
+
+    for (const [i, lateResponse] of [{ status: 503 }, { status: 304 }, response(1)].entries()) {
+      const older = startPending(2 * i + 1);
+      const newer = await refreshPricingCache({ cachePath, now: 2 * i + 2, fetch: async () => response(10 + i) });
+      assert.equal(newer.status, "updated");
+      const saved = readPricingCache({ cachePath });
+      older.finish(lateResponse);
+      await older.result;
+      assert.deepEqual(readPricingCache({ cachePath }), saved);
+    }
+
+    // A newer failure only advances the cooldown. The pending success is still useful.
+    const pending = startPending(7);
+    await refreshPricingCache({ cachePath, now: 8, fetch: async () => ({ status: 503 }) });
+    pending.finish(response(20));
+    assert.equal((await pending.result).status, "updated");
+    const cache = readPricingCache({ cachePath });
+    assert.equal(cache.checkedAt, 8);
+    assert.equal(cache.updatedAt, 7);
+    assert.equal(cache.models.model[0], 20);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate updates", async () => {
   const root = mkdtempSync(join(tmpdir(), "agy-statusline-cache-"));
   const cachePath = join(root, "litellm-pricing.json");

@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const LITELLM_PRICING_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -182,10 +183,9 @@ export function stripLiteLLMData(raw) {
 }
 
 function writeJsonAtomic(filePath, value) {
-  mkdirSync(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
   try {
+    writeFileSync(tmpPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
     renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -197,17 +197,45 @@ function writeJsonAtomic(filePath, value) {
   }
 }
 
-function persistAttemptCooldown(cachePath, existing, now) {
+// Serialize only the local read/modify/write. Separate CLI processes may fetch concurrently.
+async function acquireCacheLock(cachePath) {
+  mkdirSync(dirname(cachePath), { recursive: true });
+  const lock = `${cachePath}.lock`;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      mkdirSync(lock);
+      return lock;
+    } catch (err) {
+      if (err.code !== "EEXIST" || attempt >= 20) throw err;
+      // Recover an abandoned lock if a writer was killed mid-commit.
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 60_000) rmdirSync(lock);
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+      await delay(10);
+    }
+  }
+}
+
+async function persistRefresh(cachePath, now, update) {
+  const lock = await acquireCacheLock(cachePath);
   try {
-    writeJsonAtomic(cachePath, {
-      etag: existing?.etag ?? null,
-      checkedAt: now,
-      updatedAt: existing?.updatedAt ?? null,
-      models: existing?.models ?? {},
-    });
+    // Failures and 304s must never restore the snapshot from before the fetch.
+    const current = readPricingCache({ cachePath }) ?? { etag: null, updatedAt: null, models: {} };
+    const checkedAt = Math.max(current.checkedAt ?? 0, now);
+    // A newer failed attempt advances checkedAt but shouldn't block a successful update.
+    if (!update || current.updatedAt > now) {
+      if (checkedAt !== current.checkedAt) writeJsonAtomic(cachePath, { ...current, checkedAt });
+      return { status: "unchanged", count: Object.keys(current.models).length };
+    }
+    const unchanged = JSON.stringify(current.models) === JSON.stringify(update.models);
+    const updatedAt = unchanged ? (current.updatedAt ?? now) : now;
+    writeJsonAtomic(cachePath, { ...update, checkedAt, updatedAt });
+    return { status: unchanged ? "unchanged" : "updated", count: Object.keys(update.models).length };
+  } finally {
     clearMemoizedCache();
-  } catch {
-    // Ignore read-only filesystem errors on best-effort cooldown persistence.
+    rmdirSync(lock);
   }
 }
 
@@ -253,41 +281,31 @@ export async function refreshPricingCache(options = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
 
+  let update = null;
+  let failure = null;
   try {
     const res = await fetchImpl(url, { headers, signal: controller.signal });
-    if (res.status === 304 && existing && existingCount > 0) {
-      writeJsonAtomic(cachePath, { ...existing, checkedAt: now });
-      clearMemoizedCache();
-      return { status: "unchanged", count: existingCount };
+    if (res.ok) {
+      const models = stripLiteLLMData(await res.json());
+      if (Object.keys(models).length) {
+        update = { models, etag: res.headers?.get?.("etag") ?? null };
+      } else {
+        failure = { status: "error", count: 0 };
+      }
+    } else if (res.status !== 304 || !existingCount) {
+      failure = { status: "error", code: res.status, count: 0 };
     }
-    if (!res.ok) {
-      persistAttemptCooldown(cachePath, existing, now);
-      return { status: "error", code: res.status, count: 0 };
-    }
-
-    const raw = await res.json();
-    const models = stripLiteLLMData(raw);
-    const count = Object.keys(models).length;
-    if (count === 0) {
-      persistAttemptCooldown(cachePath, existing, now);
-      return { status: "error", count: 0 };
-    }
-
-    const etag = res.headers?.get?.("etag") ?? existing?.etag ?? null;
-    const unchanged = existingCount > 0 && JSON.stringify(existing.models) === JSON.stringify(models);
-    writeJsonAtomic(cachePath, {
-      etag,
-      checkedAt: now,
-      updatedAt: unchanged ? (existing.updatedAt ?? now) : now,
-      models,
-    });
-    clearMemoizedCache();
-    return { status: unchanged ? "unchanged" : "updated", count };
   } catch {
-    persistAttemptCooldown(cachePath, existing, now);
-    return { status: "error", count: 0 };
+    failure = { status: "error", count: 0 };
   } finally {
     clearTimeout(timer);
+  }
+
+  try {
+    const result = await persistRefresh(cachePath, now, update);
+    return failure ?? result;
+  } catch {
+    return failure ?? { status: "error", count: 0 };
   }
 }
 
