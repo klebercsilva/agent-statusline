@@ -78,17 +78,17 @@ export function parseTtlSeconds(value) {
 export const isCacheTtlDisabled = (env) =>
   isTruthyEnv(env?.DISABLE_PROMPT_CACHING) || DISABLED_TTL_RE.test(String(env?.AGENT_STATUSLINE_CACHE_TTL ?? "").trim());
 
-/** Resolve prompt-cache TTL tier (`300` or `3600`) from an Anthropic-style usage object when cache writes occurred. */
+// Only a tier breakdown can override a known transcript TTL or Claude's one-hour setting.
+function explicitCacheTierTtl(usage) {
+  const cc = usage?.cache_creation;
+  if (cc?.ephemeral_5m_input_tokens > 0) return DEFAULT_CACHE_TTL_SECONDS;
+  if (cc?.ephemeral_1h_input_tokens > 0) return ONE_HOUR_CACHE_TTL_SECONDS;
+  return null;
+}
+
+/** A new transcript write without a tier starts the default five-minute timer. */
 export function resolveCacheTierTtl(usage) {
-  if (!usage || typeof usage !== "object") return null;
-  const cc = usage.cache_creation;
-  if (cc && typeof cc === "object") {
-    const oneHour = cc.ephemeral_1h_input_tokens ?? 0;
-    const fiveMin = cc.ephemeral_5m_input_tokens ?? 0;
-    if (oneHour > 0 && fiveMin <= 0) return ONE_HOUR_CACHE_TTL_SECONDS;
-    if (fiveMin > 0) return DEFAULT_CACHE_TTL_SECONDS;
-  }
-  return (usage.cache_creation_input_tokens ?? 0) > 0 ? DEFAULT_CACHE_TTL_SECONDS : null;
+  return explicitCacheTierTtl(usage) ?? (usage?.cache_creation_input_tokens > 0 ? DEFAULT_CACHE_TTL_SECONDS : null);
 }
 
 function parseTimestampMs(value) {
@@ -111,7 +111,7 @@ function resolveCacheTtlSeconds(data, options = {}) {
   return (
     parseTtlSeconds(env?.AGENT_STATUSLINE_CACHE_TTL) ??
     parseTtlSeconds(data?.prompt_cache?.ttl_seconds) ??
-    resolveCacheTierTtl(data?.context_window?.current_usage) ??
+    explicitCacheTierTtl(data?.context_window?.current_usage) ??
     parseTtlSeconds(options.cacheState?.ttlSeconds) ??
     (isClaudeModel(extractModelId(data)) && isTruthyEnv(env?.ENABLE_PROMPT_CACHING_1H) ? ONE_HOUR_CACHE_TTL_SECONDS : null) ??
     DEFAULT_CACHE_TTL_SECONDS
