@@ -338,32 +338,35 @@ function buildLookupCandidates(modelName) {
     .trim()
     .replace(/\([^)]*\)/g, "") // Strip display suffixes like "(High)" or "(1M context)"
     .replace(/\[[^\]]*\]/g, "") // Strip context tags like "[1m]"
-    .replace(/@.*$/, "") // Strip Vertex AI "@YYYYMMDD" tags
     .trim();
 
   cleaned = cleaned.replace(COLON_ROUTER_PREFIX_RE, "");
   const slashIdx = cleaned.lastIndexOf("/");
   if (slashIdx !== -1) cleaned = cleaned.slice(slashIdx + 1);
+  const exact = cleaned.toLowerCase();
 
   cleaned = cleaned
+    .replace(/@(\d{8})$/, "-$1") // Vertex AI snapshot
+    .replace(/@.*$/, "")
     .replace(BEDROCK_VENDOR_PREFIX_RE, "")
     .replace(TRAILING_TAG_RE, "")
     .replace(BEDROCK_VERSION_SUFFIX_RE, "");
 
-  const base = cleaned
+  const versioned = cleaned
     .toLowerCase()
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .replace(DATE_SUFFIX_RE, "");
+    .replace(/^-|-$/g, "");
 
-  if (!base) return [];
+  if (!versioned) return [];
 
-  const candidates = new Set([base]);
-  const noEffort = base.replace(EFFORT_SUFFIX_RE, "");
-  candidates.add(noEffort);
-  for (const c of [...candidates]) {
-    candidates.add(c.replace(CHANNEL_SUFFIX_RE, ""));
+  // Try the exact snapshot first, then peel suffixes in either order.
+  const candidates = new Set([exact, versioned]);
+  for (const candidate of candidates) {
+    for (const suffix of [EFFORT_SUFFIX_RE, DATE_SUFFIX_RE, CHANNEL_SUFFIX_RE]) {
+      const shorter = candidate.replace(suffix, "");
+      if (shorter) candidates.add(shorter);
+    }
   }
   // Handle dot vs dash version differences (e.g., "claude-sonnet-4.6" <-> "claude-sonnet-4-6").
   for (const c of [...candidates]) {

@@ -324,6 +324,28 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
   }
 });
 
+test("modelRates prefers dated snapshots and falls back to the base model for unknown dates", () => {
+  const pricingMap = {
+    "gpt-4o": [2.5, 10],
+    "gpt-4o-2024-05-13": [5, 15],
+    "claude-sonnet-4-20250514": [3, 15],
+    "claude-sonnet-4@20250515": [4, 20],
+    "claude-sonnet-4": [2, 10],
+  };
+  assert.equal(modelRates("openai/gpt-4o-2024-05-13", { pricingMap }).in, 5);
+  assert.equal(modelRates("gpt-4o-2024-08-06", { pricingMap }).in, 2.5);
+  assert.equal(modelRates("vertex_ai/claude-sonnet-4@20250514", { pricingMap }).in, 3);
+  assert.equal(modelRates("vertex_ai/claude-sonnet-4@20250515", { pricingMap }).in, 4);
+});
+
+test("pricing strips effort and date suffixes in either order without collapsing variants", () => {
+  const opts = { pricingMap: { "custom-model": [9, 13], "gemini-2.5-flash": [7, 10] } };
+  assert.equal(modelRates("custom-model-05-20-thinking", opts).in, 9);
+  assert.equal(modelRates("custom-model-thinking-05-20", opts).in, 9);
+  assert.equal(modelRates("gemini-2.5-flash-05-20-thinking", opts).in, 7);
+  assert.equal(modelRates("custom-model-mini-05-20-thinking", opts).in, 0.5);
+});
+
 test("modelRates resolves display names, Bedrock/Vertex/gateway prefixes, dates, and distinct tiers", () => {
   const opts = { pricingMap: SAMPLE_PRICING_MAP };
   assert.deepEqual(modelRates("Gemini 4 Neon (High)", opts), { in: 3.0, out: 15.0, cacheWrite: 3.0, cacheRead: 0.15 });
