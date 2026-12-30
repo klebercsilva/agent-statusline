@@ -4,7 +4,6 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import {
   REFRESH_COOLDOWN_MS,
@@ -43,6 +42,14 @@ import {
   resolveLocalSessionData,
   resolveSessionCacheState,
 } from "../src/usage.mjs";
+
+// Match the CLI's optional SQLite support without hiding unrelated import errors.
+let DatabaseSync;
+try {
+  ({ DatabaseSync } = await import("node:sqlite"));
+} catch (error) {
+  if (error.code !== "ERR_UNKNOWN_BUILTIN_MODULE") throw error;
+}
 
 const BIN = resolve(dirname(fileURLToPath(import.meta.url)), "../bin/agent-statusline.mjs");
 
@@ -738,7 +745,7 @@ test("supports Claude Code rate_limits schema (used_percentage and ISO resets_at
   );
 });
 
-test("parses Antigravity SQLite DBs with cache reads, placeholder resolution, deduplication, and day bounds", () => {
+test("parses Antigravity SQLite DBs with cache reads, placeholder resolution, deduplication, and day bounds", { skip: !DatabaseSync }, () => {
   const root = mkdtempSync(join(tmpdir(), "agy-statusline-ag-"));
   const pricingOpts = { pricingMap: SAMPLE_PRICING_MAP };
   try {
@@ -834,9 +841,12 @@ test("parses Claude Code and Codex JSONLs with streaming dedup, mixed record pre
     mkdirSync(claudeDir, { recursive: true });
     mkdirSync(codexDir, { recursive: true });
 
-    createAntigravityDb(join(agDir, "conv-today.db"), [
-      { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 1_000_000, responseId: "r1", createdAt: todayIso },
-    ]);
+    if (DatabaseSync) {
+      createAntigravityDb(join(agDir, "conv-today.db"), [
+        { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 1_000_000, responseId: "r1", createdAt: todayIso },
+      ]);
+    }
+
     writeFileSync(
       join(claudeDir, "sess.jsonl"),
       JSON.stringify({
@@ -875,7 +885,7 @@ test("parses Claude Code and Codex JSONLs with streaming dedup, mixed record pre
       env: { CLAUDE_CONFIG_DIR: "/nonexistent/claude", CODEX_HOME: "/nonexistent/codex" },
       ...pricingOpts,
     });
-    assert.equal(total.toFixed(3), "1.235");
+    assert.equal(total.toFixed(3), DatabaseSync ? "1.235" : "0.635");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -890,21 +900,23 @@ test("extracts prompt-cache activity timestamps and TTL tiers across Antigravity
     const t3 = "2026-12-05T16:29:30.000Z";
 
     const agDir = join(root, ".gemini", "antigravity-cli", "conversations");
-    const dbPath = join(agDir, "conv-cache.db");
-    createAntigravityDb(dbPath, [
-      { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, responseId: "r1", createdAt: t1 },
-      { model: "gemini-4-neon", inputTokens: 20_000, outputTokens: 5_000, cacheReadTokens: 100_000, responseId: "r2", createdAt: t2 },
-    ]);
-    const parsedDb = parseAntigravityDb(dbPath, null, pricingOpts);
-    assert.equal(parsedDb.lastActivityMs, Date.parse(t2));
-    assert.equal(
-      resolveSessionCacheState({ conversation_id: "conv-cache" }, { homeDir: root, ...pricingOpts }).lastActivityMs,
-      Date.parse(t2),
-    );
-    assert.deepEqual(
-      resolveSessionCacheState({ transcript_path: dbPath }, pricingOpts),
-      { lastActivityMs: Date.parse(t2), ttlSeconds: null },
-    );
+    if (DatabaseSync) {
+      const dbPath = join(agDir, "conv-cache.db");
+      createAntigravityDb(dbPath, [
+        { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, responseId: "r1", createdAt: t1 },
+        { model: "gemini-4-neon", inputTokens: 20_000, outputTokens: 5_000, cacheReadTokens: 100_000, responseId: "r2", createdAt: t2 },
+      ]);
+      const parsedDb = parseAntigravityDb(dbPath, null, pricingOpts);
+      assert.equal(parsedDb.lastActivityMs, Date.parse(t2));
+      assert.equal(
+        resolveSessionCacheState({ conversation_id: "conv-cache" }, { homeDir: root, ...pricingOpts }).lastActivityMs,
+        Date.parse(t2),
+      );
+      assert.deepEqual(
+        resolveSessionCacheState({ transcript_path: dbPath }, pricingOpts),
+        { lastActivityMs: Date.parse(t2), ttlSeconds: null },
+      );
+    }
 
     // Claude Code JSONL: deduplicates streaming chunks, ignores <synthetic> & zero-token stubs, preserves 1h tier across cache-read turns
     const claudeDir = join(root, ".claude", "projects", "proj-b");
@@ -1095,13 +1107,15 @@ test("extracts prompt-cache activity timestamps and TTL tiers across Antigravity
       cacheState: { lastActivityMs: Date.parse(t2), ttlSeconds: ONE_HOUR_CACHE_TTL_SECONDS },
     });
 
-    // Empty Antigravity DB with matching ID does not fall through to Claude/Codex transcripts
-    createAntigravityDb(join(agDir, "sess-1h.db"), []);
-    const emptyAg = resolveLocalSessionData(
-      { session_id: "sess-1h" },
-      { homeDir: root, includeCosts: false, includeCacheState: true },
-    );
-    assert.equal(emptyAg.cacheState, null);
+    if (DatabaseSync) {
+      // Empty Antigravity DB with matching ID does not fall through to Claude/Codex transcripts
+      createAntigravityDb(join(agDir, "sess-1h.db"), []);
+      const emptyAg = resolveLocalSessionData(
+        { session_id: "sess-1h" },
+        { homeDir: root, includeCosts: false, includeCacheState: true },
+      );
+      assert.equal(emptyAg.cacheState, null);
+    }
 
     // Explicit transcript_path that does not exist yet on turn 0 returns null without scanning session directories
     assert.equal(
@@ -1143,84 +1157,86 @@ test("CLI binary resolves local Antigravity session + daily totals, supports fla
     });
     assert.equal(ok.trim(), "Model: Codex | Ctx: 0 | Total: 1.5k | Cost: $0.01");
 
-    const agDir = join(fakeHome, ".gemini", "antigravity-cli", "conversations");
-    const todayIso = new Date().toISOString();
-    createAntigravityDb(join(agDir, "active-conv.db"), [
-      { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 1_000_000, responseId: "r1", createdAt: todayIso },
-    ]);
-    createAntigravityDb(join(agDir, "subagent-conv.db"), [
-      { model: "gemini-4-hydrogen-tiered-high", inputTokens: 200_000, outputTokens: 20_000, cacheReadTokens: 1_000_000, responseId: "r2", createdAt: todayIso },
-    ]);
+    if (DatabaseSync) {
+      const agDir = join(fakeHome, ".gemini", "antigravity-cli", "conversations");
+      const todayIso = new Date().toISOString();
+      createAntigravityDb(join(agDir, "active-conv.db"), [
+        { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 1_000_000, responseId: "r1", createdAt: todayIso },
+      ]);
+      createAntigravityDb(join(agDir, "subagent-conv.db"), [
+        { model: "gemini-4-hydrogen-tiered-high", inputTokens: 200_000, outputTokens: 20_000, cacheReadTokens: 1_000_000, responseId: "r2", createdAt: todayIso },
+      ]);
 
-    const agyOut = execFileSync("node", [BIN], {
-      input: JSON.stringify({
-        conversation_id: "active-conv",
-        model: { display_name: "Gemini 4 Neon (High)" },
-        context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
-        quota: {
-          "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 },
-          "gemini-weekly": { remaining_fraction: 0.6, reset_in_seconds: 86400 },
-        },
-      }),
-      env: { ...baseEnv, AGENT_STATUSLINE_NO_LOCAL_COSTS: "0" },
-      encoding: "utf8",
-    });
-    assert.equal(
-      agyOut.trim(),
-      "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.60 ($1.13 today) | 5h: 80% left (resets in 1h 00m) | Weekly: 60% left",
-    );
+      const agyOut = execFileSync("node", [BIN], {
+        input: JSON.stringify({
+          conversation_id: "active-conv",
+          model: { display_name: "Gemini 4 Neon (High)" },
+          context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
+          quota: {
+            "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 },
+            "gemini-weekly": { remaining_fraction: 0.6, reset_in_seconds: 86400 },
+          },
+        }),
+        env: { ...baseEnv, AGENT_STATUSLINE_NO_LOCAL_COSTS: "0" },
+        encoding: "utf8",
+      });
+      assert.equal(
+        agyOut.trim(),
+        "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.60 ($1.13 today) | 5h: 80% left (resets in 1h 00m) | Weekly: 60% left",
+      );
 
-    const agyApiKeyOut = execFileSync("node", [BIN], {
-      input: JSON.stringify({
-        conversation_id: "active-conv",
-        model: { display_name: "Gemini 4 Neon (High)" },
-        context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
-        quota: {
-          "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 },
-          "gemini-weekly": { remaining_fraction: 0.6, reset_in_seconds: 86400 },
-        },
-      }),
-      env: { ...baseEnv, GEMINI_API_KEY: "test-key" },
-      encoding: "utf8",
-    });
-    assert.match(
-      agyApiKeyOut.trim(),
-      /^Model: Gemini 4 Neon \(High\) \| Ctx: 0 \| Total: 110\.0k \| Cost: \$0\.60 \(\$1\.13 today\) \| Cache: (?:5m 00s|4m \d\ds) left$/,
-    );
+      const agyApiKeyOut = execFileSync("node", [BIN], {
+        input: JSON.stringify({
+          conversation_id: "active-conv",
+          model: { display_name: "Gemini 4 Neon (High)" },
+          context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
+          quota: {
+            "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 },
+            "gemini-weekly": { remaining_fraction: 0.6, reset_in_seconds: 86400 },
+          },
+        }),
+        env: { ...baseEnv, GEMINI_API_KEY: "test-key" },
+        encoding: "utf8",
+      });
+      assert.match(
+        agyApiKeyOut.trim(),
+        /^Model: Gemini 4 Neon \(High\) \| Ctx: 0 \| Total: 110\.0k \| Cost: \$0\.60 \(\$1\.13 today\) \| Cache: (?:5m 00s|4m \d\ds) left$/,
+      );
 
-    const agyCacheOffOut = execFileSync("node", [BIN], {
-      input: JSON.stringify({
-        conversation_id: "active-conv",
-        model: { display_name: "Gemini 4 Neon (High)" },
-        context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
-        quota: { "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 } },
-      }),
-      env: { ...baseEnv, GEMINI_API_KEY: "test-key", AGENT_STATUSLINE_CACHE_TTL: "off" },
-      encoding: "utf8",
-    });
-    assert.equal(
-      agyCacheOffOut.trim(),
-      "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.60 ($1.13 today)",
-    );
+      const agyCacheOffOut = execFileSync("node", [BIN], {
+        input: JSON.stringify({
+          conversation_id: "active-conv",
+          model: { display_name: "Gemini 4 Neon (High)" },
+          context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
+          quota: { "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 } },
+        }),
+        env: { ...baseEnv, GEMINI_API_KEY: "test-key", AGENT_STATUSLINE_CACHE_TTL: "off" },
+        encoding: "utf8",
+      });
+      assert.equal(
+        agyCacheOffOut.trim(),
+        "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.60 ($1.13 today)",
+      );
 
-    const coldConvIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-    createAntigravityDb(join(agDir, "cold-conv.db"), [
-      { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, responseId: "r-cold", createdAt: coldConvIso },
-    ]);
-    const agyColdOut = execFileSync("node", [BIN], {
-      input: JSON.stringify({
-        conversation_id: "cold-conv",
-        model: { display_name: "Gemini 4 Neon (High)" },
-        context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
-        quota: { "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 } },
-      }),
-      env: { ...baseEnv, GEMINI_API_KEY: "test-key", AGENT_STATUSLINE_NO_LOCAL_COSTS: "1" },
-      encoding: "utf8",
-    });
-    assert.equal(
-      agyColdOut.trim(),
-      "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.45 | Cache: cold",
-    );
+      const coldConvIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      createAntigravityDb(join(agDir, "cold-conv.db"), [
+        { model: "gemini-4-neon", inputTokens: 100_000, outputTokens: 10_000, cacheReadTokens: 0, responseId: "r-cold", createdAt: coldConvIso },
+      ]);
+      const agyColdOut = execFileSync("node", [BIN], {
+        input: JSON.stringify({
+          conversation_id: "cold-conv",
+          model: { display_name: "Gemini 4 Neon (High)" },
+          context_window: { total_input_tokens: 100_000, total_output_tokens: 10_000 },
+          quota: { "gemini-5h": { remaining_fraction: 0.8, reset_in_seconds: 3600 } },
+        }),
+        env: { ...baseEnv, GEMINI_API_KEY: "test-key", AGENT_STATUSLINE_NO_LOCAL_COSTS: "1" },
+        encoding: "utf8",
+      });
+      assert.equal(
+        agyColdOut.trim(),
+        "Model: Gemini 4 Neon (High) | Ctx: 0 | Total: 110.0k | Cost: $0.45 | Cache: cold",
+      );
+    }
 
     // Claude Code API-key session with transcript_path resolves cache TTL from transcript
     const claudeTranscript = join(fakeHome, ".claude", "projects", "demo", "claude-api.jsonl");
