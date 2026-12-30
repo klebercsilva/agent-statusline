@@ -240,22 +240,20 @@ export function isSubscriptionSession(data, options = {}) {
   }
 
   if (env) {
-    if (
-      isTruthyEnv(env.CLAUDE_CODE_USE_BEDROCK) ||
-      isTruthyEnv(env.CLAUDE_CODE_USE_VERTEX) ||
-      isTruthyEnv(env.CLAUDE_CODE_USE_FOUNDRY) ||
-      isTruthyEnv(env.GOOGLE_GENAI_USE_VERTEXAI) ||
-      hasEnvValue(env.LITELLM_API_KEY) ||
-      hasEnvValue(env.LITELLM_BASE_URL)
-    ) {
-      return false;
-    }
+    if (hasEnvValue(env.LITELLM_API_KEY) || hasEnvValue(env.LITELLM_BASE_URL)) return false;
 
     const lowerModel = modelId.toLowerCase();
     const isClaude = isClaudeModel(lowerModel);
     const isGemini = /gemini/.test(lowerModel);
     const isOpenAI = /codex|gpt|(?:^|\/)o[134](?:\b|-)/.test(lowerModel);
     const isOther = !isClaude && !isGemini && !isOpenAI;
+
+    if (isClaude && (
+      isTruthyEnv(env.CLAUDE_CODE_USE_BEDROCK) ||
+      isTruthyEnv(env.CLAUDE_CODE_USE_VERTEX) ||
+      isTruthyEnv(env.CLAUDE_CODE_USE_FOUNDRY)
+    )) return false;
+    if (isGemini && isTruthyEnv(env.GOOGLE_GENAI_USE_VERTEXAI)) return false;
 
     if (isClaude || isOther) {
       if (hasEnvValue(env.ANTHROPIC_API_KEY) || hasEnvValue(env.ANTHROPIC_AUTH_TOKEN) || isCustomBaseUrl(env.ANTHROPIC_BASE_URL, ANTHROPIC_HOST_RE)) {
