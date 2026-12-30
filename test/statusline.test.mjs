@@ -457,6 +457,19 @@ test("clamps today total to at least session cost when stdin is ahead of disk fl
   assert.equal(out, "Model: Claude Opus 5.5 | Ctx: 0 | Total: 1.5k | Cost: $1.25 ($1.25 today)");
 });
 
+test("Gemini model IDs select Gemini quotas even when the label omits the provider", () => {
+  const line = renderStatusline({
+    model: { id: "gemini-4-neon", display_name: "Neon (High)" },
+    quota: {
+      "3p-5h": { remaining_fraction: 0.1 },
+      "3p-weekly": { remaining_fraction: 0.2 },
+      "gemini-5h": { remaining_fraction: 0.8 },
+      "gemini-weekly": { remaining_fraction: 0.9 },
+    },
+  }, { noColor: true });
+  assert.equal(line, "Model: Neon (High) | 5h: 80% left | Weekly: 90% left");
+});
+
 test("switches 5h color to red below 20% and selects 3p buckets for Claude models", () => {
   const payload = {
     model: { display_name: "Claude Opus" },
