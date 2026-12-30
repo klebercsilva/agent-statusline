@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { acquireCacheLock } from "./pricing-lock.mjs";
 
 export const LITELLM_PRICING_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -182,10 +183,9 @@ export function stripLiteLLMData(raw) {
 }
 
 function writeJsonAtomic(filePath, value) {
-  mkdirSync(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
   try {
+    writeFileSync(tmpPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });
     renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -197,17 +197,36 @@ function writeJsonAtomic(filePath, value) {
   }
 }
 
-function persistAttemptCooldown(cachePath, existing, now) {
+// Serialize only the local commit. The lock is released before any retry fetch.
+async function persistRefresh(cachePath, now, update) {
+  const release = await acquireCacheLock(cachePath);
   try {
-    writeJsonAtomic(cachePath, {
-      etag: existing?.etag ?? null,
-      checkedAt: now,
-      updatedAt: existing?.updatedAt ?? null,
-      models: existing?.models ?? {},
-    });
+    const current = readPricingCache({ cachePath }) ?? { etag: null, updatedAt: null, models: {} };
+    const checkedAt = Math.max(current.checkedAt ?? 0, now);
+    const count = Object.keys(current.models).length;
+
+    // Only successful validations supersede pending responses. A failure advances
+    // the cooldown, and unchanged prices keep the original updatedAt.
+    const validatedAt = current.validatedAt ?? current.updatedAt;
+    const superseded = validatedAt != null && validatedAt >= now && count > 0 &&
+      Object.values(current.models).every(isValidTuple);
+    if (!update || superseded) {
+      if (checkedAt !== current.checkedAt) writeJsonAtomic(cachePath, { ...current, checkedAt });
+      return { status: "unchanged", count };
+    }
+
+    const unchanged = JSON.stringify(current.models) === JSON.stringify(update.models);
+    if (update.notModified && (!unchanged || current.etag !== update.etag)) {
+      // The 304 validated a snapshot that was removed, damaged or replaced in flight.
+      return { status: "retry" };
+    }
+    const updatedAt = unchanged ? (current.updatedAt ?? now) : now;
+    const etag = update.etag ?? (unchanged ? current.etag : null);
+    writeJsonAtomic(cachePath, { models: update.models, etag, checkedAt, validatedAt: now, updatedAt });
+    return { status: unchanged ? "unchanged" : "updated", count: Object.keys(update.models).length };
+  } finally {
     clearMemoizedCache();
-  } catch {
-    // Ignore read-only filesystem errors on best-effort cooldown persistence.
+    release();
   }
 }
 
@@ -245,50 +264,44 @@ export async function refreshPricingCache(options = {}) {
   if (typeof fetchImpl !== "function") return { status: "unavailable", count: 0 };
 
   const existing = readPricingCache({ cachePath });
-  const existingCount = existing ? Object.keys(existing.models).length : 0;
+  const rates = Object.values(existing?.models ?? {});
   const headers = { Accept: "application/json" };
-  if (existing?.etag && existingCount > 0) headers["If-None-Match"] = existing.etag;
+  if (existing?.etag && rates.length && rates.every(isValidTuple)) headers["If-None-Match"] = existing.etag;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
 
+  // A failed disk commit already exhausted its lock budget. Don't queue a second write.
+  const commit = (update) => persistRefresh(cachePath, now, update).catch(() => ({ status: "error", count: 0 }));
+  const failure = { status: "error", count: 0 };
   try {
-    const res = await fetchImpl(url, { headers, signal: controller.signal });
-    if (res.status === 304 && existing && existingCount > 0) {
-      writeJsonAtomic(cachePath, { ...existing, checkedAt: now });
-      clearMemoizedCache();
-      return { status: "unchanged", count: existingCount };
-    }
-    if (!res.ok) {
-      persistAttemptCooldown(cachePath, existing, now);
-      return { status: "error", code: res.status, count: 0 };
-    }
+    let res = await fetchImpl(url, { headers, signal: controller.signal });
+    if (res.status === 304 && headers["If-None-Match"]) {
+      const result = await commit({
+        notModified: true, etag: existing.etag, models: existing.models,
+      });
+      if (result.status !== "retry") return result;
 
-    const raw = await res.json();
-    const models = stripLiteLLMData(raw);
-    const count = Object.keys(models).length;
-    if (count === 0) {
-      persistAttemptCooldown(cachePath, existing, now);
-      return { status: "error", count: 0 };
+      // Retry once without a validator, within the original timeout budget.
+      res = await fetchImpl(url, { headers: { Accept: "application/json" }, signal: controller.signal });
     }
-
-    const etag = res.headers?.get?.("etag") ?? existing?.etag ?? null;
-    const unchanged = existingCount > 0 && JSON.stringify(existing.models) === JSON.stringify(models);
-    writeJsonAtomic(cachePath, {
-      etag,
-      checkedAt: now,
-      updatedAt: unchanged ? (existing.updatedAt ?? now) : now,
-      models,
-    });
-    clearMemoizedCache();
-    return { status: unchanged ? "unchanged" : "updated", count };
+    if (res.ok && res.status !== 304) {
+      const models = stripLiteLLMData(await res.json());
+      if (Object.keys(models).length) {
+        return commit({ models, etag: res.headers?.get?.("etag") ?? null });
+      }
+    } else {
+      failure.code = res.status;
+    }
   } catch {
-    persistAttemptCooldown(cachePath, existing, now);
-    return { status: "error", count: 0 };
+    // Offline or invalid response. Record only the attempt cooldown.
   } finally {
     clearTimeout(timer);
   }
+
+  await commit(null);
+  return failure;
 }
 
 let memoPath = null;
