@@ -719,6 +719,22 @@ test("shows prompt cache TTL countdown or cold state instead of quota limits on 
   assert.equal(subOut, "Model: Claude Sonnet | Ctx: 20.0k | Total: 7.0k | Cost: $0.12 | 5h: 75% left | Weekly: 60% left");
 });
 
+test("flat Claude writes preserve the one-hour transcript tier or environment setting", () => {
+  const now = Date.now();
+  const usage = { cache_creation_input_tokens: 1000 };
+  const data = { model: "claude-sonnet-4-6", context_window: { current_usage: usage } };
+  const remaining = (env, ttlSeconds) => resolveCacheTtlStatus(data, {
+    now, env, cacheState: { lastActivityMs: now - 600_000, ttlSeconds },
+  }).remainingSeconds;
+  const oneHour = { ENABLE_PROMPT_CACHING_1H: "1" };
+  assert.equal(remaining({}, 3600), 3000);
+  assert.equal(remaining(oneHour), 3000);
+  assert.equal(remaining({}), 0);
+  assert.equal(remaining(oneHour, 300), 0);
+  usage.cache_creation = { ephemeral_5m_input_tokens: 1000 };
+  assert.equal(remaining(oneHour, 3600), 0);
+});
+
 test("supports Claude Code rate_limits schema (used_percentage and ISO resets_at)", () => {
   const nowMs = Date.parse("2026-12-05T16:30:00.000Z");
   const futureIso = new Date(nowMs + 3665 * 1000).toISOString();
