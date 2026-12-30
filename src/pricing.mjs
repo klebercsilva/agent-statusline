@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { join } from "node:path";
+import { acquireCacheLock } from "./pricing-lock.mjs";
 
 export const LITELLM_PRICING_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -197,45 +197,36 @@ function writeJsonAtomic(filePath, value) {
   }
 }
 
-// Serialize only the local read/modify/write. Separate CLI processes may fetch concurrently.
-async function acquireCacheLock(cachePath) {
-  mkdirSync(dirname(cachePath), { recursive: true });
-  const lock = `${cachePath}.lock`;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      mkdirSync(lock);
-      return lock;
-    } catch (err) {
-      if (err.code !== "EEXIST" || attempt >= 20) throw err;
-      // Recover an abandoned lock if a writer was killed mid-commit.
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > 60_000) rmdirSync(lock);
-      } catch (e) {
-        if (e.code !== "ENOENT") throw e;
-      }
-      await delay(10);
-    }
-  }
-}
-
+// Serialize only the local commit. The lock is released before any retry fetch.
 async function persistRefresh(cachePath, now, update) {
-  const lock = await acquireCacheLock(cachePath);
+  const release = await acquireCacheLock(cachePath);
   try {
-    // Failures and 304s must never restore the snapshot from before the fetch.
     const current = readPricingCache({ cachePath }) ?? { etag: null, updatedAt: null, models: {} };
     const checkedAt = Math.max(current.checkedAt ?? 0, now);
-    // A newer failed attempt advances checkedAt but shouldn't block a successful update.
-    if (!update || current.updatedAt > now) {
+    const count = Object.keys(current.models).length;
+
+    // Only successful validations supersede pending responses. A failure advances
+    // the cooldown, and unchanged prices keep the original updatedAt.
+    const validatedAt = current.validatedAt ?? current.updatedAt;
+    const superseded = validatedAt != null && validatedAt >= now && count > 0 &&
+      Object.values(current.models).every(isValidTuple);
+    if (!update || superseded) {
       if (checkedAt !== current.checkedAt) writeJsonAtomic(cachePath, { ...current, checkedAt });
-      return { status: "unchanged", count: Object.keys(current.models).length };
+      return { status: "unchanged", count };
     }
+
     const unchanged = JSON.stringify(current.models) === JSON.stringify(update.models);
+    if (update.notModified && (!unchanged || current.etag !== update.etag)) {
+      // The 304 validated a snapshot that was removed, damaged or replaced in flight.
+      return { status: "retry" };
+    }
     const updatedAt = unchanged ? (current.updatedAt ?? now) : now;
-    writeJsonAtomic(cachePath, { ...update, checkedAt, updatedAt });
+    const etag = update.etag ?? (unchanged ? current.etag : null);
+    writeJsonAtomic(cachePath, { models: update.models, etag, checkedAt, validatedAt: now, updatedAt });
     return { status: unchanged ? "unchanged" : "updated", count: Object.keys(update.models).length };
   } finally {
     clearMemoizedCache();
-    rmdirSync(lock);
+    release();
   }
 }
 
@@ -273,40 +264,44 @@ export async function refreshPricingCache(options = {}) {
   if (typeof fetchImpl !== "function") return { status: "unavailable", count: 0 };
 
   const existing = readPricingCache({ cachePath });
-  const existingCount = existing ? Object.keys(existing.models).length : 0;
+  const rates = Object.values(existing?.models ?? {});
   const headers = { Accept: "application/json" };
-  if (existing?.etag && existingCount > 0) headers["If-None-Match"] = existing.etag;
+  if (existing?.etag && rates.length && rates.every(isValidTuple)) headers["If-None-Match"] = existing.etag;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
 
-  let update = null;
-  let failure = null;
+  // A failed disk commit already exhausted its lock budget. Don't queue a second write.
+  const commit = (update) => persistRefresh(cachePath, now, update).catch(() => ({ status: "error", count: 0 }));
+  const failure = { status: "error", count: 0 };
   try {
-    const res = await fetchImpl(url, { headers, signal: controller.signal });
-    if (res.ok) {
+    let res = await fetchImpl(url, { headers, signal: controller.signal });
+    if (res.status === 304 && headers["If-None-Match"]) {
+      const result = await commit({
+        notModified: true, etag: existing.etag, models: existing.models,
+      });
+      if (result.status !== "retry") return result;
+
+      // Retry once without a validator, within the original timeout budget.
+      res = await fetchImpl(url, { headers: { Accept: "application/json" }, signal: controller.signal });
+    }
+    if (res.ok && res.status !== 304) {
       const models = stripLiteLLMData(await res.json());
       if (Object.keys(models).length) {
-        update = { models, etag: res.headers?.get?.("etag") ?? null };
-      } else {
-        failure = { status: "error", count: 0 };
+        return commit({ models, etag: res.headers?.get?.("etag") ?? null });
       }
-    } else if (res.status !== 304 || !existingCount) {
-      failure = { status: "error", code: res.status, count: 0 };
+    } else {
+      failure.code = res.status;
     }
   } catch {
-    failure = { status: "error", count: 0 };
+    // Offline or invalid response. Record only the attempt cooldown.
   } finally {
     clearTimeout(timer);
   }
 
-  try {
-    const result = await persistRefresh(cachePath, now, update);
-    return failure ?? result;
-  } catch {
-    return failure ?? { status: "error", count: 0 };
-  }
+  await commit(null);
+  return failure;
 }
 
 let memoPath = null;

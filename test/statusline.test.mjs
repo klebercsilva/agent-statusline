@@ -255,6 +255,7 @@ test("overlapping refreshes keep newer prices when an older fetch fails or retur
     assert.equal((await pending.result).status, "updated");
     const cache = readPricingCache({ cachePath });
     assert.equal(cache.checkedAt, 8);
+    assert.equal(cache.validatedAt, 7);
     assert.equal(cache.updatedAt, 7);
     assert.equal(cache.models.model[0], 20);
   } finally {
@@ -299,6 +300,7 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
     assert.deepEqual(readPricingCache({ cachePath }), {
       etag: '"etag-1"',
       checkedAt: 1000,
+      validatedAt: 1000,
       updatedAt: 1000,
       models: { "gemini-4-neon": [3, 15, null, 0.15] },
     });
@@ -341,6 +343,7 @@ test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate 
     assert.deepEqual(readPricingCache({ cachePath }), {
       etag: '"etag-2"',
       checkedAt: 3500,
+      validatedAt: 3000,
       updatedAt: 1000,
       models: { "gemini-4-neon": [3, 15, null, 0.15] },
     });
