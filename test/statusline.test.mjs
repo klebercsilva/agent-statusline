@@ -441,6 +441,20 @@ test("switches 5h color to red below 20% and selects 3p buckets for Claude model
   assert.ok(colored.includes(`${ANSI.brightBlue}Weekly: 55% left`));
 });
 
+test("cloud provider flags affect only the matching model family", () => {
+  const subscription = (model, env) => isSubscriptionSession({ model }, { env });
+  for (const flag of ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) {
+    const env = { [flag]: "1" };
+    assert.equal(subscription("claude-sonnet-4-6", env), false);
+    assert.equal(subscription("gemini-4-neon", env), true);
+    assert.equal(subscription("gpt-5.4", env), true);
+  }
+  const vertex = { GOOGLE_GENAI_USE_VERTEXAI: "true" };
+  assert.equal(subscription("claude-sonnet-4-6", vertex), true);
+  assert.equal(subscription("gpt-5.4", vertex), true);
+  assert.equal(subscription("gemini-4-neon", vertex), false);
+});
+
 test("omits quota limits on non-subscription sessions (payload, metered routes, LiteLLM proxy, and provider-matched API keys)", () => {
   const basePayload = {
     model: { id: "claude-sonnet-4-6", display_name: "Claude Sonnet" },
