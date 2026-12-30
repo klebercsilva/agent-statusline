@@ -942,6 +942,59 @@ test("parses Antigravity SQLite DBs with cache reads, placeholder resolution, de
   }
 });
 
+test("Claude cache tiers count once in both context and cost, even without aggregate writes", () => {
+  const root = mkdtempSync(join(tmpdir(), "statusline-claude-"));
+  const opts = { pricingMap: SAMPLE_PRICING_MAP, noColor: true };
+  try {
+    const file = join(root, "claude.jsonl");
+    const model = "claude-sonnet-4-6";
+    const mixed = { ephemeral_5m_input_tokens: 100_000, ephemeral_1h_input_tokens: 100_000 };
+    const cases = [
+      [{ cache_creation: { ephemeral_5m_input_tokens: 100_000 } }, "100.0k", 0.375],
+      [{ cache_creation: { ephemeral_1h_input_tokens: 100_000 } }, "100.0k", 0.6],
+      [{ cache_creation: mixed }, "200.0k", 0.975],
+      [{ cache_creation: mixed, cache_creation_input_tokens: 200_000 }, "200.0k", 0.975],
+    ];
+    for (const [usage, expectedCtx, expectedCost] of cases) {
+      const line = renderStatusline({ model, context_window: { current_usage: usage } }, opts);
+      assert.ok(line.includes("Ctx: " + expectedCtx));
+      writeFileSync(file, JSON.stringify({ type: "assistant", message: { model, usage } }));
+      assert.equal(parseClaudeJsonlCost(file, null, new Set(), opts), expectedCost);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("explicit cache misses still accrue cost without restarting the cache timer", () => {
+  const root = mkdtempSync(join(tmpdir(), "statusline-miss-"));
+  try {
+    const file = join(root, "claude.jsonl");
+    const now = Date.now();
+    const turn = (time, usage) => JSON.stringify({
+      type: "assistant", timestamp: new Date(time).toISOString(), message: { model: "claude-sonnet-4-6", usage },
+    });
+    const write = turn(now - 7_200_000, { cache_creation: { ephemeral_1h_input_tokens: 100_000 } });
+    for (const reads of [0, undefined]) {
+      const miss = turn(now, { input_tokens: 100_000, cache_creation_input_tokens: 0, cache_read_input_tokens: reads });
+      writeFileSync(file, [write, miss].join("\n"));
+      const cacheState = parseClaudeJsonlCacheState(file);
+      assert.equal(resolveCacheTtlStatus({}, { now, cacheState }).isCold, true);
+      assert.equal(parseClaudeJsonlCost(file, null, new Set(), { pricingMap: SAMPLE_PRICING_MAP }).toFixed(2), "0.90");
+      writeFileSync(file, miss);
+      assert.equal(parseClaudeJsonlCacheState(file), null);
+    }
+
+    // Preserve real hits and the activity estimate when neither counter is reported.
+    for (const usage of [{ cache_creation_input_tokens: 0, cache_read_input_tokens: 10 }, { input_tokens: 10 }]) {
+      writeFileSync(file, turn(now, usage));
+      assert.equal(parseClaudeJsonlCacheState(file).lastActivityMs, now);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("parses Claude Code and Codex JSONLs with streaming dedup, mixed record precedence, and OpenAI cache normalization", () => {
   const root = mkdtempSync(join(tmpdir(), "agy-statusline-all-"));
   const pricingOpts = { pricingMap: SAMPLE_PRICING_MAP };

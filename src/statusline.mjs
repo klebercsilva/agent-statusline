@@ -27,6 +27,13 @@ export const isTruthyEnv = (v) => /^(?:1|true|yes)$/i.test(String(v ?? "").trim(
 const isFalsyEnv = (v) => /^(?:0|false|no)$/i.test(String(v ?? "").trim());
 export const nonNegativeNum = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
 
+/** The aggregate includes both tiers when present. Some transcripts supply only the breakdown. */
+export function cacheWriteTokens(usage) {
+  const oneHour = nonNegativeNum(usage?.cache_creation?.ephemeral_1h_input_tokens) ?? 0;
+  const fiveMin = nonNegativeNum(usage?.cache_creation?.ephemeral_5m_input_tokens) ?? 0;
+  return Math.max(nonNegativeNum(usage?.cache_creation_input_tokens) ?? 0, oneHour + fiveMin);
+}
+
 export function formatTokens(n) {
   if (!Number.isFinite(n) || n < 0) return "0";
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -297,7 +304,7 @@ export function renderStatusline(data, options = {}) {
   const cu = cw?.current_usage;
   let ctxTokens = null;
   if (cu && typeof cu === "object") {
-    ctxTokens = (cu.input_tokens ?? 0) + (cu.cache_creation_input_tokens ?? 0) + (cu.cache_read_input_tokens ?? 0);
+    ctxTokens = (cu.input_tokens ?? 0) + cacheWriteTokens(cu) + (cu.cache_read_input_tokens ?? 0);
   } else if (Number.isFinite(cw?.used_percentage) && Number.isFinite(cw?.context_window_size) && cw.context_window_size > 0) {
     ctxTokens = Math.round((cw.context_window_size * cw.used_percentage) / 100);
   } else if (cw) {

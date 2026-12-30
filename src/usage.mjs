@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { calculateUsageCost } from "./pricing.mjs";
-import { nonNegativeNum, resolveCacheTierTtl } from "./statusline.mjs";
+import { cacheWriteTokens, nonNegativeNum, resolveCacheTierTtl } from "./statusline.mjs";
 
 const require = createRequire(import.meta.url);
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
@@ -355,7 +355,7 @@ function parseClaudeJsonl(filePath, bounds = null, seenMsgIds = new Set(), optio
 
   const needCost = options.includeCost !== false;
   let costUsd = 0;
-  let hasAnyUsage = false;
+  let hasCacheActivity = false;
   let lastActivityMs = null;
   let lastTierTsMs = -Infinity;
   let ttlSeconds = null;
@@ -374,28 +374,31 @@ function parseClaudeJsonl(filePath, bounds = null, seenMsgIds = new Set(), optio
     const tsMs = Number.isNaN(parsedTs) ? null : parsedTs;
     if (bounds && (tsMs === null || !isWithinBounds(tsMs, bounds))) continue;
 
-    hasAnyUsage = true;
-    if (tsMs !== null) lastActivityMs = lastActivityMs === null ? tsMs : Math.max(lastActivityMs, tsMs);
+    const writes = cacheWriteTokens(u);
+    if (needCost) {
+      costUsd += calculateUsageCost(entry.message.model, {
+        inputTokens: u.input_tokens ?? 0,
+        outputTokens: u.output_tokens ?? 0,
+        cacheWriteTokens: writes,
+        oneHourCacheWriteTokens: u.cache_creation?.ephemeral_1h_input_tokens ?? 0,
+        cacheReadTokens: u.cache_read_input_tokens ?? 0,
+      }, options);
+    }
 
+    // Explicit misses still cost money. Keep the activity estimate for logs without cache counters.
+    const hasWriteReport = u.cache_creation_input_tokens === 0 || u.cache_creation != null;
+    if (hasWriteReport && writes === 0 && !(u.cache_read_input_tokens > 0)) continue;
+    hasCacheActivity = true;
+    if (tsMs !== null) lastActivityMs = lastActivityMs === null ? tsMs : Math.max(lastActivityMs, tsMs);
     const tierTtl = resolveCacheTierTtl(u);
     const orderKey = tsMs ?? lastTierTsMs;
     if (tierTtl !== null && orderKey >= lastTierTsMs) {
       lastTierTsMs = orderKey;
       ttlSeconds = tierTtl;
     }
-
-    if (needCost) {
-      costUsd += calculateUsageCost(entry.message.model, {
-        inputTokens: u.input_tokens ?? 0,
-        outputTokens: u.output_tokens ?? 0,
-        cacheWriteTokens: u.cache_creation_input_tokens ?? 0,
-        oneHourCacheWriteTokens: u.cache_creation?.ephemeral_1h_input_tokens ?? 0,
-        cacheReadTokens: u.cache_read_input_tokens ?? 0,
-      }, options);
-    }
   }
 
-  if (hasAnyUsage && lastActivityMs === null && !bounds) {
+  if (hasCacheActivity && lastActivityMs === null && !bounds) {
     try {
       lastActivityMs = statSync(filePath).mtimeMs;
     } catch {
@@ -403,7 +406,7 @@ function parseClaudeJsonl(filePath, bounds = null, seenMsgIds = new Set(), optio
     }
   }
 
-  return { costUsd, lastActivityMs: hasAnyUsage ? lastActivityMs : null, ttlSeconds };
+  return { costUsd, lastActivityMs, ttlSeconds };
 }
 
 /** Parse a Claude Code `.jsonl` transcript and return USD cost within `bounds`. */
