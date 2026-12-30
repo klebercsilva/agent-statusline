@@ -487,6 +487,8 @@ function parseCodexJsonl(filePath, bounds = null, seenKeys = new Set(), options 
     const inRange = !bounds || (tsMs !== null && isWithinBounds(tsMs, bounds));
 
     if (entry.type === "token_usage_record" && hasCodexUsageTokens(entry.payload?.usage)) {
+      // Records take precedence over token_count only within the requested window.
+      if (!inRange) continue;
       hasTokenUsageRecord = true;
       const respId = entry.payload.response_id;
       const dedupKey = respId ? `codex:${respId}` : null;
@@ -494,11 +496,9 @@ function parseCodexJsonl(filePath, bounds = null, seenKeys = new Set(), options 
         if (seenKeys.has(dedupKey)) continue;
         seenKeys.add(dedupKey);
       }
-      if (inRange) {
-        hasRecordUsage = true;
-        if (tsMs !== null) recordLastMs = recordLastMs === null ? tsMs : Math.max(recordLastMs, tsMs);
-        if (needCost) recordUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, entry.payload.usage, options);
-      }
+      hasRecordUsage = true;
+      if (tsMs !== null) recordLastMs = recordLastMs === null ? tsMs : Math.max(recordLastMs, tsMs);
+      if (needCost) recordUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, entry.payload.usage, options);
       continue;
     }
 
@@ -535,18 +535,17 @@ function parseCodexJsonl(filePath, bounds = null, seenKeys = new Set(), options 
           total: cumulative ?? prevTotal.total,
         };
       }
-      if (!hasCodexUsageTokens(usage)) continue;
+      // Keep the pre-window cumulative baseline, but don't consume other days' dedup keys.
+      if (!inRange || !hasCodexUsageTokens(usage)) continue;
 
       const dedupKey = cumulative !== null ? `codex:${sessionKey}:${cumulative}` : null;
       if (dedupKey) {
         if (seenKeys.has(dedupKey)) continue;
         seenKeys.add(dedupKey);
       }
-      if (inRange) {
-        hasEventUsage = true;
-        if (tsMs !== null) eventLastMs = eventLastMs === null ? tsMs : Math.max(eventLastMs, tsMs);
-        if (needCost) eventUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, usage, options);
-      }
+      hasEventUsage = true;
+      if (tsMs !== null) eventLastMs = eventLastMs === null ? tsMs : Math.max(eventLastMs, tsMs);
+      if (needCost) eventUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, usage, options);
     }
   }
 

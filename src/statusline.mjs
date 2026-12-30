@@ -318,8 +318,8 @@ export function renderStatusline(data, options = {}) {
       }, options)
     : null;
   const usd = nonNegativeNum(data.cost?.total_usd ?? data.cost?.total_cost_usd) ?? nonNegativeNum(options.sessionCostUsd) ?? fallbackUsd;
-  const rawTodayUsd = nonNegativeNum(options.todayCostUsd);
-  const todayUsd = rawTodayUsd !== null && usd !== null ? Math.max(rawTodayUsd, usd) : rawTodayUsd;
+  // The session can span multiple local days, so its lifetime cost isn't a daily minimum.
+  const todayUsd = nonNegativeNum(options.todayCostUsd);
 
   if (usd !== null && todayUsd !== null) {
     parts.push(paint(ANSI.green, `Cost: $${usd.toFixed(2)} ($${todayUsd.toFixed(2)} today)`, noColor));
