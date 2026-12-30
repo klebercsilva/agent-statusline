@@ -125,6 +125,44 @@ function createAntigravityDb(dbPath, rows) {
   db.close();
 }
 
+test("Antigravity counts cache-only and split output rows with unpacked or packed steps", { skip: !DatabaseSync }, () => {
+  const root = mkdtempSync(join(tmpdir(), "statusline-proto-"));
+  try {
+    const path = join(root, "steps.db");
+    createAntigravityDb(path, []);
+    const db = new DatabaseSync(path);
+    const first = "2025-01-01T12:00:00Z";
+    const second = "2025-01-02T12:00:00Z";
+    try {
+      const step = db.prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)");
+      step.run(0, pbStringField(1, first));
+      step.run(1, pbStringField(1, second));
+      const insert = db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)");
+      const add = (idx, fields, stepField) => {
+        const usage = pbBytesField(4, Buffer.concat(fields));
+        const chat = pbBytesField(1, Buffer.concat([usage, pbStringField(19, "claude-sonnet-4-6")]));
+        insert.run(idx, Buffer.concat([chat, stepField]));
+      };
+      add(0, [pbVarintField(5, 100_000)], pbVarintField(2, 0));
+      add(1, [pbVarintField(4, 100_000)], pbVarintField(2, 0));
+      const split = [pbVarintField(9, 40_000), pbVarintField(10, 60_000)];
+      add(2, [pbVarintField(3, 0), ...split], pbBytesField(2, encodeVarint(1)));
+      add(3, [pbVarintField(3, 10_000), ...split], pbBytesField(2, encodeVarint(1)));
+    } finally {
+      db.close();
+    }
+    const readAt = (iso) => {
+      const start = Date.parse(iso);
+      return parseAntigravityDb(path, { start, end: start + 1000 }, { pricingMap: SAMPLE_PRICING_MAP });
+    };
+    assert.equal(readAt(first).lastActivityMs, Date.parse(first));
+    assert.equal(readAt(first).costUsd.toFixed(3), "0.405");
+    assert.equal(readAt(second).costUsd.toFixed(2), "1.65");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("formatTokens formats raw, k, and M cleanly", () => {
   assert.equal(formatTokens(0), "0");
   assert.equal(formatTokens(512), "512");

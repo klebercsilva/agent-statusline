@@ -180,7 +180,11 @@ function extractAntigravityTimestampMs(chatFields, rootFields, getStepMap, fallb
     const ts = fieldTimestampMs(firstField(parseProtoFields(startMeta), 4));
     if (ts !== null) return ts;
   }
-  const stepIndices = rootFields.filter((f) => f.number === 2 && f.bytes).flatMap((f) => decodePackedVarints(f.bytes));
+  // Repeated protobuf integers may be packed (wire type 2) or individual varints.
+  const stepIndices = rootFields.filter((f) => f.number === 2).flatMap((field) => {
+    if (field.wireType === 0) return [Number(field.value)];
+    return field.wireType === 2 ? decodePackedVarints(field.bytes) : [];
+  });
   const stepMap = stepIndices.length > 0 ? getStepMap() : null;
   if (stepMap) {
     const meta = stepMap.get(stepIndices[0]);
@@ -240,11 +244,11 @@ export function parseAntigravityDb(dbPath, bounds = null, options = {}) {
       const usageFields = parseProtoFields(usageBytes);
 
       const inputTokens = fieldPositiveInt(firstField(usageFields, 2));
-      const rawTotalOut = firstField(usageFields, 3);
-      const totalOutputTokens = rawTotalOut?.value !== undefined
-        ? fieldPositiveInt(rawTotalOut)
-        : fieldPositiveInt(firstField(usageFields, 9)) + fieldPositiveInt(firstField(usageFields, 10));
-      if (inputTokens === 0 && totalOutputTokens === 0) continue;
+      const totalOutputTokens = fieldPositiveInt(firstField(usageFields, 3)) ||
+        (fieldPositiveInt(firstField(usageFields, 9)) + fieldPositiveInt(firstField(usageFields, 10)));
+      const cacheWriteTokens = fieldPositiveInt(firstField(usageFields, 4));
+      const cacheReadTokens = fieldPositiveInt(firstField(usageFields, 5));
+      if (!inputTokens && !totalOutputTokens && !cacheWriteTokens && !cacheReadTokens) continue;
 
       const respId = fieldText(firstField(usageFields, 11)) || String(row.idx);
       if (seenIds.has(respId)) continue;
@@ -261,8 +265,8 @@ export function parseAntigravityDb(dbPath, bounds = null, options = {}) {
         totalUsd += calculateUsageCost(model, {
           inputTokens,
           outputTokens: totalOutputTokens,
-          cacheWriteTokens: fieldPositiveInt(firstField(usageFields, 4)),
-          cacheReadTokens: fieldPositiveInt(firstField(usageFields, 5)),
+          cacheWriteTokens,
+          cacheReadTokens,
         }, options);
       }
     }
