@@ -804,13 +804,21 @@ test("explicit cache misses still accrue cost without restarting the cache timer
       type: "assistant", timestamp: new Date(time).toISOString(), message: { model: "claude-sonnet-4-6", usage },
     });
     const write = turn(now - 7_200_000, { cache_creation: { ephemeral_1h_input_tokens: 100_000 } });
-    const miss = turn(now, { input_tokens: 100_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 });
-    writeFileSync(file, [write, miss].join("\n"));
-    const cacheState = parseClaudeJsonlCacheState(file);
-    assert.equal(resolveCacheTtlStatus({}, { now, cacheState }).isCold, true);
-    assert.equal(parseClaudeJsonlCost(file, null, new Set(), { pricingMap: SAMPLE_PRICING_MAP }).toFixed(2), "0.90");
-    writeFileSync(file, miss);
-    assert.equal(parseClaudeJsonlCacheState(file), null);
+    for (const reads of [0, undefined]) {
+      const miss = turn(now, { input_tokens: 100_000, cache_creation_input_tokens: 0, cache_read_input_tokens: reads });
+      writeFileSync(file, [write, miss].join("\n"));
+      const cacheState = parseClaudeJsonlCacheState(file);
+      assert.equal(resolveCacheTtlStatus({}, { now, cacheState }).isCold, true);
+      assert.equal(parseClaudeJsonlCost(file, null, new Set(), { pricingMap: SAMPLE_PRICING_MAP }).toFixed(2), "0.90");
+      writeFileSync(file, miss);
+      assert.equal(parseClaudeJsonlCacheState(file), null);
+    }
+
+    // Preserve real hits and the activity estimate when neither counter is reported.
+    for (const usage of [{ cache_creation_input_tokens: 0, cache_read_input_tokens: 10 }, { input_tokens: 10 }]) {
+      writeFileSync(file, turn(now, usage));
+      assert.equal(parseClaudeJsonlCacheState(file).lastActivityMs, now);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

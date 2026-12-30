@@ -382,7 +382,7 @@ function parseClaudeJsonl(filePath, bounds = null, seenMsgIds = new Set(), optio
 
     // Explicit misses still cost money. Keep the activity estimate for logs without cache counters.
     const hasWriteReport = u.cache_creation_input_tokens === 0 || u.cache_creation != null;
-    if (writes === 0 && u.cache_read_input_tokens === 0 && hasWriteReport) continue;
+    if (hasWriteReport && writes === 0 && !(u.cache_read_input_tokens > 0)) continue;
     hasCacheActivity = true;
     if (tsMs !== null) lastActivityMs = lastActivityMs === null ? tsMs : Math.max(lastActivityMs, tsMs);
     const tierTtl = resolveCacheTierTtl(u);
