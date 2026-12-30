@@ -319,7 +319,6 @@ function readClaudeAssistantEntries(filePath) {
 
   // Deduplicate streaming chunks per message.id within the file (last chunk carries final usage).
   const byMsgId = new Map();
-  const unkeyed = [];
 
   for (const line of raw.split("\n")) {
     if (!line.includes('"usage"') || !line.includes('"assistant"')) continue;
@@ -333,12 +332,13 @@ function readClaudeAssistantEntries(filePath) {
     const model = entry.message.model;
     if (!model || model === "<synthetic>") continue;
 
-    const msgId = entry.message.id;
-    if (msgId) byMsgId.set(msgId, entry);
-    else unkeyed.push(entry);
+    // Reinsert the final chunk in file order. Unkeyed entries are always unique.
+    const key = entry.message.id || entry;
+    byMsgId.delete(key);
+    byMsgId.set(key, entry);
   }
 
-  return [...byMsgId.values(), ...unkeyed];
+  return [...byMsgId.values()];
 }
 
 const hasClaudeUsageTokens = (u) =>
@@ -473,9 +473,13 @@ function parseCodexJsonl(filePath, bounds = null, seenKeys = new Set(), options 
       continue;
     }
 
-    if (needCost && (entry.type === "turn_context" || entry.type === "session_meta") && typeof entry.payload?.model === "string") {
-      sessionModel = entry.payload.model;
-      continue;
+    if (needCost && typeof entry.payload?.model === "string") {
+      // Blank model IDs on metadata and usage events inherit the last known model.
+      entry.payload.model = entry.payload.model.trim() || undefined;
+      if (entry.type === "turn_context" || entry.type === "session_meta") {
+        sessionModel = entry.payload.model ?? sessionModel;
+        continue;
+      }
     }
 
     const parsedTs = Date.parse(entry.timestamp ?? "");
@@ -655,7 +659,9 @@ function resolveExistingFile(filePath) {
 
 function resolveAntigravitySessionDb(data, options = {}) {
   const rawTranscript = typeof data?.transcript_path === "string" ? data.transcript_path.trim() : "";
-  if (rawTranscript) return rawTranscript.endsWith(".db") ? resolveExistingFile(rawTranscript) : null;
+  if (rawTranscript.endsWith(".db")) return resolveExistingFile(rawTranscript);
+  // A JSONL path rules out guessing by session_id, but an explicit conversation_id still identifies the DB.
+  if (rawTranscript && !data?.conversation_id) return null;
   return findAntigravityDbPath(data?.conversation_id ?? data?.session_id, options);
 }
 

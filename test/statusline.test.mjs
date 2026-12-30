@@ -898,6 +898,13 @@ test("parses Antigravity SQLite DBs with cache reads, placeholder resolution, de
     assert.equal(parseAntigravityDbCost(dbPath, null, pricingOpts).toFixed(2), "1.20");
     assert.equal(getAntigravitySessionCost("conv-1", { roots: { antigravity: [root] }, ...pricingOpts }).toFixed(2), "1.20");
 
+    const transcript_path = join(root, "transcript.jsonl");
+    writeFileSync(transcript_path, "");
+    const options = { roots: { antigravity: [root] }, ...pricingOpts };
+    const session = resolveLocalSessionData({ transcript_path, conversation_id: "conv-1" }, options);
+    assert.equal(session.sessionCostUsd.toFixed(2), "1.20");
+    assert.equal(resolveLocalSessionData({ transcript_path, session_id: "conv-1" }, options).sessionCostUsd, null);
+
     const bounds = getLocalDayBounds(new Date());
     assert.equal(parseAntigravityDbCost(dbPath, bounds, pricingOpts).toFixed(2), "0.60");
   } finally {
@@ -1010,6 +1017,41 @@ test("parses Claude Code and Codex JSONLs with streaming dedup, mixed record pre
       ...pricingOpts,
     });
     assert.equal(total.toFixed(3), "1.235");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("blank Codex model fields preserve the last known session price", () => {
+  const root = mkdtempSync(join(tmpdir(), "statusline-codex-"));
+  try {
+    const path = join(root, "rollout.jsonl");
+    const entries = [
+      { type: "session_meta", payload: { model: "gpt-5.4" } },
+      { type: "turn_context", payload: { model: "" } },
+      { type: "token_usage_record", payload: { model: "  ", usage: { input_tokens: 100_000 } } },
+      { type: "token_usage_record", payload: { usage: { input_tokens: 100_000 } } },
+    ];
+    writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+    assert.equal(parseCodexJsonlCost(path, null, new Set(), { pricingMap: SAMPLE_PRICING_MAP }), 0.5);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Claude final chunks and unkeyed turns keep file order when timestamps are missing", () => {
+  const root = mkdtempSync(join(tmpdir(), "statusline-order-"));
+  try {
+    const path = join(root, "claude.jsonl");
+    const turn = (id, usage, timestamp) => JSON.stringify({
+      type: "assistant", timestamp, message: { id, model: "claude-sonnet-4-6", usage },
+    });
+    const five = turn(undefined, { cache_creation_input_tokens: 500 });
+    const hour = turn("a", { cache_creation: { ephemeral_1h_input_tokens: 200 } }, new Date().toISOString());
+    for (const [entries, expected] of [[[five, hour], 3600], [[hour, five], 300], [[hour, five, hour], 3600]]) {
+      writeFileSync(path, entries.join("\n"));
+      assert.equal(parseClaudeJsonlCacheState(path).ttlSeconds, expected);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
