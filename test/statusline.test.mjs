@@ -506,6 +506,25 @@ test("omits quota limits on non-subscription sessions (payload, metered routes, 
   );
 });
 
+test("placeholder IDs use the display name to match provider API keys", () => {
+  const data = {
+    model: { id: "MODEL_PLACEHOLDER_M16", display_name: "Gemini 3.1 Pro (High)" },
+    quota: { "gemini-5h": { remaining_fraction: 0.5 } },
+    prompt_cache: { remaining_seconds: 90 },
+  };
+  const render = (env) => renderStatusline(data, { noColor: true, env });
+  assert.equal(render({ GEMINI_API_KEY: "test" }), "Model: Gemini 3.1 Pro (High) | Cache: 1m 30s left");
+  assert.equal(render({ ANTHROPIC_API_KEY: "test" }), "Model: Gemini 3.1 Pro (High) | 5h: 50% left");
+  assert.equal(render({ OPENAI_API_KEY: "test" }), "Model: Gemini 3.1 Pro (High) | 5h: 50% left");
+
+  const now = Date.now();
+  const claude = { model: { id: "MODEL_PLACEHOLDER_M35", display_name: "Claude Sonnet 4.6" } };
+  const status = resolveCacheTtlStatus(claude, {
+    now, env: { ENABLE_PROMPT_CACHING_1H: "1" }, cacheState: { lastActivityMs: now },
+  });
+  assert.equal(status.ttlSeconds, 3600);
+});
+
 test("shows prompt cache TTL countdown or cold state instead of quota limits on non-subscription sessions", () => {
   const nowMs = Date.parse("2026-12-05T16:30:00.000Z");
   const basePayload = {

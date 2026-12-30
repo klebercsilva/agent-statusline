@@ -103,7 +103,13 @@ function parseTimestampMs(value) {
 
 const parseEpochMs = (value) => (value instanceof Date ? nonNegativeNum(value.getTime()) : nonNegativeNum(value));
 
-const extractModelId = (data) => (typeof data?.model === "string" ? data.model : data?.model?.id || data?.model?.display_name || "");
+function extractModelId(data) {
+  const model = data?.model;
+  if (typeof model === "string") return model;
+  if (model?.id && !/^MODEL_PLACEHOLDER_/i.test(model.id)) return model.id;
+  return model?.display_name || model?.id || "";
+}
+
 const isClaudeModel = (modelId) => /claude|anthropic|opus|sonnet|haiku/i.test(modelId);
 
 function resolveCacheTtlSeconds(data, options = {}) {
