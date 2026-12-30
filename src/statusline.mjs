@@ -285,7 +285,7 @@ export function renderStatusline(data, options = {}) {
   const rawModelId = data.model?.id;
   const modelName = typeof data.model === "string" ? data.model : data.model?.display_name || rawModelId || null;
   const pricingModel = rawModelId && !/^MODEL_PLACEHOLDER_/i.test(rawModelId) ? rawModelId : modelName;
-  const isGemini = /gemini/i.test(modelName ?? "");
+  const isGemini = /gemini/i.test(pricingModel) || /gemini/i.test(modelName);
 
   if (modelName) parts.push(paint(ANSI.cyan, `Model: ${modelName}`, noColor));
 
