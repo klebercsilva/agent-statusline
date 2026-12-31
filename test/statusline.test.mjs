@@ -478,6 +478,17 @@ test("pricing strips effort and date suffixes in either order without collapsing
   assert.equal(modelRates("custom-model-mini-05-20-thinking", opts).in, 0.5);
 });
 
+test("prefix pricing stops at the longest initial key, including malformed rates", () => {
+  const pricingMap = { custom: [8, 10], "custom-base": [6, 9], "custom-bad": null };
+  const price = (name) => modelRates(name, { pricingMap }).in;
+  assert.equal(price("custom-base-special"), 6);
+  assert.equal(price("custom-bad"), 2);
+  assert.equal(price("custom-bad-special"), 2);
+  pricingMap["custom-new"] = [4, 7];
+  assert.equal(price("custom-new"), 4);
+  assert.equal(price("custom-new-special"), 8);
+});
+
 test("modelRates resolves display names, Bedrock/Vertex/gateway prefixes, dates, and distinct tiers", () => {
   const opts = { pricingMap: SAMPLE_PRICING_MAP };
   assert.deepEqual(modelRates("Gemini 4 Neon (High)", opts), { in: 3.0, out: 15.0, cacheWrite: 3.0, cacheRead: 0.15 });
@@ -565,6 +576,17 @@ test("renders full Antigravity CLI payload with Gemini 4 Neon pricing and today 
   assert.ok(colored.includes(`${ANSI.green}Cost: $0.58 ($9.63 today)`));
   assert.ok(colored.includes(`${ANSI.yellow}5h: 79% left (resets in 4h 34m)`));
   assert.ok(colored.includes(`${ANSI.brightBlue}Weekly: 63% left`));
+});
+
+test("reported and local session costs skip price lookup, including a reported zero", () => {
+  const data = { model: "demo", context_window: { total_input_tokens: 1_000_000 } };
+  const options = {
+    noColor: true,
+    sessionCostUsd: 1.25,
+    get pricingMap() { assert.fail("unexpected pricing lookup"); },
+  };
+  assert.match(renderStatusline(data, options), /Cost: \$1\.25$/);
+  assert.match(renderStatusline({ ...data, cost: { total_usd: 0 } }, options), /Cost: \$0\.00$/);
 });
 
 test("keeps the local daily total separate from lifetime session cost, including after midnight", () => {

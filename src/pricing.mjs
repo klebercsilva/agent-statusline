@@ -304,36 +304,27 @@ export async function refreshPricingCache(options = {}) {
   return failure;
 }
 
-let memoPath = null;
-let memoModels = null;
-let memoSortedKeys = null;
-const pricingMapKeysCache = new WeakMap();
+let memo;
+const prefixKeysByMap = new WeakMap();
 
 export function clearMemoizedCache() {
-  memoPath = null;
-  memoModels = null;
-  memoSortedKeys = null;
+  memo = undefined;
 }
 
-function getLookupIndex(options = {}) {
-  if (options.pricingMap && typeof options.pricingMap === "object") {
-    let sortedKeys = pricingMapKeysCache.get(options.pricingMap);
-    if (!sortedKeys) {
-      sortedKeys = Object.keys(options.pricingMap).sort((a, b) => b.length - a.length);
-      pricingMapKeysCache.set(options.pricingMap, sortedKeys);
-    }
-    return { models: options.pricingMap, sortedKeys };
+function getPricingModels(options) {
+  const models = options.pricingMap;
+  if (models && typeof models === "object") {
+    // Supplied maps historically use their initial keys for prefixes, but live values for exact matches.
+    if (!prefixKeysByMap.has(models)) prefixKeysByMap.set(models, new Set(Object.keys(models)));
+    return { models, prefixKeys: prefixKeysByMap.get(models) };
   }
+
   const cachePath = getPricingCachePath(options);
-  if (memoPath === cachePath) {
-    return { models: memoModels, sortedKeys: memoSortedKeys };
+  if (memo?.cachePath !== cachePath) {
+    const models = readPricingCache({ cachePath })?.models;
+    memo = { cachePath, models: models && Object.keys(models).length ? models : null };
   }
-  const cache = readPricingCache({ cachePath });
-  const keys = cache?.models ? Object.keys(cache.models) : [];
-  memoPath = cachePath;
-  memoModels = keys.length > 0 ? cache.models : null;
-  memoSortedKeys = memoModels ? keys.sort((a, b) => b.length - a.length) : null;
-  return { models: memoModels, sortedKeys: memoSortedKeys };
+  return memo;
 }
 
 function tupleToRates(modelName, tuple) {
@@ -389,14 +380,16 @@ function buildLookupCandidates(modelName) {
   return [...candidates].filter(Boolean);
 }
 
-function longestPrefixKey(candidate, sortedKeys) {
-  for (const key of sortedKeys) {
-    if (candidate === key) return key;
-    if (candidate.startsWith(`${key}-`)) {
-      const rest = candidate.slice(key.length + 1);
-      if (VERSION_CONTINUATION_RE.test(rest) || DISTINCT_VARIANT_RE.test(rest)) return null;
-      return key;
-    }
+function lookupPrefix(models, candidate, prefixKeys) {
+  const hasKey = (key) => prefixKeys ? prefixKeys.has(key) : Object.hasOwn(models, key);
+  // A malformed exact match still blocks fallback to a shorter model.
+  if (hasKey(candidate)) return null;
+  for (let i = candidate.lastIndexOf("-"); i > 0; i = candidate.lastIndexOf("-", i - 1)) {
+    const key = candidate.slice(0, i);
+    if (!hasKey(key)) continue;
+    const rest = candidate.slice(i + 1);
+    if (VERSION_CONTINUATION_RE.test(rest) || DISTINCT_VARIANT_RE.test(rest)) return null;
+    return lookupTuple(models, key);
   }
   return null;
 }
@@ -410,7 +403,7 @@ export function modelRates(modelName, options = {}) {
   const raw = String(modelName ?? "").trim();
   if (!raw) return DEFAULT_RATES;
 
-  const { models, sortedKeys } = getLookupIndex(options);
+  const { models, prefixKeys } = getPricingModels(options);
   if (models) {
     const candidates = buildLookupCandidates(raw);
     for (const c of candidates) {
@@ -418,8 +411,7 @@ export function modelRates(modelName, options = {}) {
       if (hit) return tupleToRates(raw, hit);
     }
     for (const c of candidates) {
-      const prefix = longestPrefixKey(c, sortedKeys);
-      const hit = prefix ? lookupTuple(models, prefix) : null;
+      const hit = lookupPrefix(models, c, prefixKeys);
       if (hit) return tupleToRates(raw, hit);
     }
   }

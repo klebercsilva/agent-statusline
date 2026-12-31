@@ -316,15 +316,15 @@ export function renderStatusline(data, options = {}) {
   const totalOut = cw?.total_output_tokens ?? 0;
   if (cw) parts.push(paint(ANSI.magenta, `Total: ${formatTokens(totalIn + totalOut)}`, noColor));
 
-  const fallbackUsd = cw
-    ? calculateUsageCost(pricingModel, {
-        inputTokens: totalIn,
-        outputTokens: totalOut,
-        cacheWriteTokens: cw.total_cache_creation_input_tokens ?? 0,
-        cacheReadTokens: cw.total_cache_read_input_tokens ?? 0,
-      }, options)
-    : null;
-  const usd = nonNegativeNum(data.cost?.total_usd ?? data.cost?.total_cost_usd) ?? nonNegativeNum(options.sessionCostUsd) ?? fallbackUsd;
+  let usd = nonNegativeNum(data.cost?.total_usd ?? data.cost?.total_cost_usd) ?? nonNegativeNum(options.sessionCostUsd);
+  if (usd === null && cw) {
+    usd = calculateUsageCost(pricingModel, {
+      inputTokens: totalIn,
+      outputTokens: totalOut,
+      cacheWriteTokens: cw.total_cache_creation_input_tokens ?? 0,
+      cacheReadTokens: cw.total_cache_read_input_tokens ?? 0,
+    }, options);
+  }
   // The session can span multiple local days, so its lifetime cost isn't a daily minimum.
   const todayUsd = nonNegativeNum(options.todayCostUsd);
 
