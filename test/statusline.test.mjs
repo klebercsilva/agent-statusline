@@ -1183,6 +1183,23 @@ test("parses Claude Code and Codex JSONLs with streaming dedup, mixed record pre
   }
 });
 
+test("a duplicate Codex record still supersedes earlier token counts in the same file", () => {
+  const root = mkdtempSync(join(tmpdir(), "statusline-record-"));
+  try {
+    const file = join(root, "rollout.jsonl");
+    const usage = { input_tokens: 100_000 };
+    const entries = [
+      { type: "event_msg", payload: { type: "token_count", info: { last_token_usage: usage } } },
+      { type: "token_usage_record", payload: { response_id: "known", usage } },
+    ];
+    writeFileSync(file, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+    assert.equal(parseCodexJsonlCost(file, null, new Set(["codex:known"]), { pricingMap: SAMPLE_PRICING_MAP }), 0);
+    assert.deepEqual(resolveSessionCacheState({ transcript_path: file }), parseCodexJsonlCacheState(file));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("blank Codex model fields preserve the last known session price", () => {
   const root = mkdtempSync(join(tmpdir(), "statusline-codex-"));
   try {

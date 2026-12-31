@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { calculateUsageCost } from "./pricing.mjs";
 import { cacheWriteTokens, nonNegativeNum, resolveCacheTierTtl } from "./statusline.mjs";
 
@@ -287,40 +287,67 @@ export function parseAntigravityDb(dbPath, bounds = null, options = {}) {
 export const parseAntigravityDbCost = (dbPath, bounds = null, pricingOptions = {}) =>
   parseAntigravityDb(dbPath, bounds, { ...pricingOptions, includeTimestamps: Boolean(bounds) })?.costUsd ?? null;
 
-function collectJsonlFilesModifiedSince(dir, minMtimeMs, out = []) {
+function existingFile(path) {
+  try {
+    const stat = statSync(path);
+    return stat.isFile() ? { path, stat } : null;
+  } catch {
+    return null;
+  }
+}
+
+function* matchingFiles(dir, matchName) {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
-    return out;
+    return;
   }
   for (const entry of entries) {
-    const full = join(dir, entry.name);
+    const path = join(dir, entry.name);
     if (entry.isDirectory()) {
-      collectJsonlFilesModifiedSince(full, minMtimeMs, out);
-    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-      try {
-        if (statSync(full).mtimeMs >= minMtimeMs) out.push(full);
-      } catch {
-        continue;
-      }
+      yield* matchingFiles(path, matchName);
+    } else if (entry.isFile() && matchName(entry.name)) {
+      const file = existingFile(path);
+      if (file) yield file;
     }
   }
-  return out;
 }
 
-function readClaudeAssistantEntries(filePath) {
-  let raw;
+function readJsonl(filePath) {
   try {
-    raw = readFileSync(filePath, "utf8");
+    return { filePath, lines: readFileSync(filePath, "utf8").split("\n") };
   } catch {
     return null;
   }
+}
 
+function dailyTranscript({ path, stat }, active) {
+  // The agent may have appended to or replaced its log since cache detection.
+  const previous = active?.stat;
+  if (active?.transcript && stat.ino === previous.ino && stat.size === previous.size &&
+      stat.mtimeMs === previous.mtimeMs && stat.ctimeMs === previous.ctimeMs && resolve(path) === resolve(active.path)) {
+    return active.transcript;
+  }
+  return readJsonl(path);
+}
+
+function jsonlCacheState(transcript, ...parsers) {
+  if (!transcript) return null;
+  for (const parse of parsers) {
+    const result = parse(transcript, null, new Set(), { includeCost: false });
+    if (result?.lastActivityMs != null) {
+      return { lastActivityMs: result.lastActivityMs, ttlSeconds: result.ttlSeconds };
+    }
+  }
+  return null;
+}
+
+function claudeAssistantEntries(lines) {
   // Deduplicate streaming chunks per message.id within the file (last chunk carries final usage).
   const byMsgId = new Map();
 
-  for (const line of raw.split("\n")) {
+  for (const line of lines) {
     if (!line.includes('"usage"') || !line.includes('"assistant"')) continue;
     let entry;
     try {
@@ -338,7 +365,7 @@ function readClaudeAssistantEntries(filePath) {
     byMsgId.set(key, entry);
   }
 
-  return [...byMsgId.values()];
+  return byMsgId.values();
 }
 
 const hasClaudeUsageTokens = (u) =>
@@ -349,10 +376,9 @@ const hasClaudeUsageTokens = (u) =>
   (u.cache_creation?.ephemeral_1h_input_tokens ?? 0) > 0 ||
   (u.cache_creation?.ephemeral_5m_input_tokens ?? 0) > 0;
 
-function parseClaudeJsonl(filePath, bounds = null, seenMsgIds = new Set(), options = {}) {
-  const entries = readClaudeAssistantEntries(filePath);
-  if (!entries) return null;
-
+function parseClaudeJsonl(transcript, bounds, seenMsgIds, options) {
+  if (!transcript) return null;
+  const { filePath, lines } = transcript;
   const needCost = options.includeCost !== false;
   let costUsd = 0;
   let hasCacheActivity = false;
@@ -360,7 +386,7 @@ function parseClaudeJsonl(filePath, bounds = null, seenMsgIds = new Set(), optio
   let lastTierTsMs = -Infinity;
   let ttlSeconds = null;
 
-  for (const entry of entries) {
+  for (const entry of claudeAssistantEntries(lines)) {
     const u = entry.message.usage;
     if (!hasClaudeUsageTokens(u)) continue;
 
@@ -411,12 +437,11 @@ function parseClaudeJsonl(filePath, bounds = null, seenMsgIds = new Set(), optio
 
 /** Parse a Claude Code `.jsonl` transcript and return USD cost within `bounds`. */
 export const parseClaudeJsonlCost = (filePath, bounds = null, seenMsgIds = new Set(), pricingOptions = {}) =>
-  parseClaudeJsonl(filePath, bounds, seenMsgIds, pricingOptions)?.costUsd ?? 0;
+  parseClaudeJsonl(readJsonl(filePath), bounds, seenMsgIds, pricingOptions)?.costUsd ?? 0;
 
 /** Extract the latest prompt-cache activity timestamp and TTL tier from a Claude Code `.jsonl` transcript. */
 export function parseClaudeJsonlCacheState(filePath) {
-  const parsed = parseClaudeJsonl(filePath, null, new Set(), { includeCost: false });
-  return parsed?.lastActivityMs != null ? { lastActivityMs: parsed.lastActivityMs, ttlSeconds: parsed.ttlSeconds } : null;
+  return jsonlCacheState(readJsonl(filePath), parseClaudeJsonl);
 }
 
 function normalizeCodexCost(model, usage, pricingOptions = {}) {
@@ -434,33 +459,46 @@ function normalizeCodexCost(model, usage, pricingOptions = {}) {
   }, pricingOptions);
 }
 
-const hasCodexUsageTokens = (u) =>
-  (u?.input_tokens ?? 0) > 0 ||
-  (u?.cached_input_tokens ?? 0) > 0 ||
-  (u?.cache_write_input_tokens ?? 0) > 0 ||
-  (u?.output_tokens ?? 0) > 0;
+const CODEX_COUNTERS = ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens"];
+const hasCodexUsageTokens = (usage) => CODEX_COUNTERS.some((key) => (usage?.[key] ?? 0) > 0);
 
-function parseCodexJsonl(filePath, bounds = null, seenKeys = new Set(), options = {}) {
-  let raw;
-  try {
-    raw = readFileSync(filePath, "utf8");
-  } catch {
-    return null;
+function codexEventUsage(info, previous) {
+  const total = info.total_token_usage;
+  const cumulative = Number.isFinite(total?.total_tokens) ? total.total_tokens : null;
+  if (cumulative !== null && cumulative === previous.total_tokens) return null;
+
+  const usage = info.last_token_usage || {};
+  if (total) {
+    for (const key of CODEX_COUNTERS) {
+      if (!info.last_token_usage) usage[key] = Math.max(0, (total[key] ?? 0) - (previous[key] ?? 0));
+      if (total[key] != null) previous[key] = total[key];
+    }
+    if (cumulative !== null) previous.total_tokens = cumulative;
+  }
+  return { usage, cumulative };
+}
+
+function parseCodexJsonl(transcript, bounds, seenKeys, options) {
+  if (!transcript) return null;
+  const { filePath, lines } = transcript;
+  const needCost = options.includeCost !== false;
+  const sessionKey = basename(filePath, ".jsonl");
+  const previous = { total_tokens: -1 };
+  let sessionModel = "codex";
+  const events = { costUsd: 0, lastActivityMs: null, hasUsage: false };
+  let records = null;
+
+  function addUsage(summary, key, tsMs, model, usage) {
+    if (key) {
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+    }
+    summary.hasUsage = true;
+    if (tsMs !== null) summary.lastActivityMs = Math.max(summary.lastActivityMs ?? tsMs, tsMs);
+    if (needCost) summary.costUsd += normalizeCodexCost(model ?? sessionModel, usage, options);
   }
 
-  const needCost = options.includeCost !== false;
-  let sessionModel = "codex";
-  let hasTokenUsageRecord = false;
-  let prevTotal = { input: 0, cached: 0, cacheWrite: 0, output: 0, total: -1 };
-  let recordUsd = 0;
-  let eventUsd = 0;
-  let hasRecordUsage = false;
-  let hasEventUsage = false;
-  let recordLastMs = null;
-  let eventLastMs = null;
-  const sessionKey = basename(filePath, ".jsonl");
-
-  for (const line of raw.split("\n")) {
+  for (const line of lines) {
     if (!line.trim()) continue;
     if (
       (!needCost || (!line.includes("turn_context") && !line.includes("session_meta"))) &&
@@ -489,94 +527,41 @@ function parseCodexJsonl(filePath, bounds = null, seenKeys = new Set(), options 
     const tsMs = Number.isNaN(parsedTs) ? null : parsedTs;
     const inRange = !bounds || (tsMs !== null && isWithinBounds(tsMs, bounds));
 
-    if (entry.type === "token_usage_record" && hasCodexUsageTokens(entry.payload?.usage)) {
-      // Records take precedence over token_count only within the requested window.
+    const { payload } = entry;
+    if (entry.type === "token_usage_record" && hasCodexUsageTokens(payload?.usage)) {
       if (!inRange) continue;
-      hasTokenUsageRecord = true;
-      const respId = entry.payload.response_id;
-      const dedupKey = respId ? `codex:${respId}` : null;
-      if (dedupKey) {
-        if (seenKeys.has(dedupKey)) continue;
-        seenKeys.add(dedupKey);
-      }
-      hasRecordUsage = true;
-      if (tsMs !== null) recordLastMs = recordLastMs === null ? tsMs : Math.max(recordLastMs, tsMs);
-      if (needCost) recordUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, entry.payload.usage, options);
-      continue;
-    }
-
-    if (entry.type === "event_msg" && entry.payload?.type === "token_count" && !hasTokenUsageRecord) {
-      const info = entry.payload.info;
-      if (!info) continue;
-      const total = info.total_token_usage;
-      const cumulative = Number.isFinite(total?.total_tokens) ? total.total_tokens : null;
-      if (cumulative !== null && cumulative === prevTotal.total) continue;
-
-      const last = info.last_token_usage;
-      const usage = last
-        ? {
-            input_tokens: last.input_tokens ?? 0,
-            cached_input_tokens: last.cached_input_tokens ?? 0,
-            cache_write_input_tokens: last.cache_write_input_tokens ?? 0,
-            output_tokens: last.output_tokens ?? 0,
-          }
-        : total
-          ? {
-              input_tokens: Math.max(0, (total.input_tokens ?? 0) - prevTotal.input),
-              cached_input_tokens: Math.max(0, (total.cached_input_tokens ?? 0) - prevTotal.cached),
-              cache_write_input_tokens: Math.max(0, (total.cache_write_input_tokens ?? 0) - prevTotal.cacheWrite),
-              output_tokens: Math.max(0, (total.output_tokens ?? 0) - prevTotal.output),
-            }
-          : null;
-
-      if (total) {
-        prevTotal = {
-          input: total.input_tokens ?? prevTotal.input,
-          cached: total.cached_input_tokens ?? prevTotal.cached,
-          cacheWrite: total.cache_write_input_tokens ?? prevTotal.cacheWrite,
-          output: total.output_tokens ?? prevTotal.output,
-          total: cumulative ?? prevTotal.total,
-        };
-      }
-      // Keep the pre-window cumulative baseline, but don't consume other days' dedup keys.
-      if (!inRange || !hasCodexUsageTokens(usage)) continue;
-
-      const dedupKey = cumulative !== null ? `codex:${sessionKey}:${cumulative}` : null;
-      if (dedupKey) {
-        if (seenKeys.has(dedupKey)) continue;
-        seenKeys.add(dedupKey);
-      }
-      hasEventUsage = true;
-      if (tsMs !== null) eventLastMs = eventLastMs === null ? tsMs : Math.max(eventLastMs, tsMs);
-      if (needCost) eventUsd += normalizeCodexCost(entry.payload.model ?? sessionModel, usage, options);
+      // Even a duplicate in-range record supersedes token_count events.
+      records ??= { costUsd: 0, lastActivityMs: null, hasUsage: false };
+      const key = payload.response_id ? `codex:${payload.response_id}` : null;
+      addUsage(records, key, tsMs, payload.model, payload.usage);
+    } else if (!records && entry.type === "event_msg" && payload?.type === "token_count" && payload.info) {
+      // Advance the cumulative baseline before filtering by day, but only deduplicate in-range events.
+      const event = codexEventUsage(payload.info, previous);
+      if (!inRange || !event || !hasCodexUsageTokens(event.usage)) continue;
+      const key = event.cumulative !== null ? `codex:${sessionKey}:${event.cumulative}` : null;
+      addUsage(events, key, tsMs, payload.model, event.usage);
     }
   }
 
-  const hasAnyUsage = hasTokenUsageRecord ? hasRecordUsage : hasEventUsage;
-  let lastActivityMs = hasTokenUsageRecord ? recordLastMs : eventLastMs;
-  if (hasAnyUsage && lastActivityMs === null && !bounds) {
+  const summary = records ?? events;
+  if (summary.hasUsage && summary.lastActivityMs === null && !bounds) {
     try {
-      lastActivityMs = statSync(filePath).mtimeMs;
+      summary.lastActivityMs = statSync(filePath).mtimeMs;
     } catch {
       return null;
     }
   }
 
-  return {
-    costUsd: hasTokenUsageRecord ? recordUsd : eventUsd,
-    lastActivityMs: hasAnyUsage ? lastActivityMs : null,
-    ttlSeconds: null,
-  };
+  return { costUsd: summary.costUsd, lastActivityMs: summary.lastActivityMs, ttlSeconds: null };
 }
 
 /** Parse a Codex rollout `.jsonl` file and return USD cost within `bounds`. */
 export const parseCodexJsonlCost = (filePath, bounds = null, seenKeys = new Set(), pricingOptions = {}) =>
-  parseCodexJsonl(filePath, bounds, seenKeys, pricingOptions)?.costUsd ?? 0;
+  parseCodexJsonl(readJsonl(filePath), bounds, seenKeys, pricingOptions)?.costUsd ?? 0;
 
 /** Extract the latest prompt-cache activity timestamp from a Codex rollout `.jsonl` file. */
 export function parseCodexJsonlCacheState(filePath) {
-  const parsed = parseCodexJsonl(filePath, null, new Set(), { includeCost: false });
-  return parsed?.lastActivityMs != null ? { lastActivityMs: parsed.lastActivityMs, ttlSeconds: null } : null;
+  return jsonlCacheState(readJsonl(filePath), parseCodexJsonl);
 }
 
 function defaultRoots(homeDir, env = process.env) {
@@ -607,71 +592,32 @@ function findAntigravityDbPath(conversationId, options = {}) {
 
   for (const dir of roots) {
     const dbPath = join(dir, `${safeId}.db`);
-    try {
-      if (statSync(dbPath).isFile()) return dbPath;
-    } catch {
-      continue;
-    }
+    if (existingFile(dbPath)) return dbPath;
   }
   return null;
 }
 
 function findNewestMatchingFile(dirs, matchName) {
-  let bestPath = null;
-  let bestMtime = -Infinity;
-
-  const walk = (dir) => {
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
+  let newest = null;
+  for (const dir of dirs ?? []) {
+    for (const file of matchingFiles(dir, matchName)) {
+      if (!newest || file.stat.mtimeMs > newest.stat.mtimeMs) newest = file;
     }
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.isFile() && matchName(entry.name)) {
-        try {
-          const mtime = statSync(full).mtimeMs;
-          if (mtime > bestMtime) {
-            bestMtime = mtime;
-            bestPath = full;
-          }
-        } catch {
-          continue;
-        }
-      }
-    }
-  };
-
-  for (const dir of dirs ?? []) walk(dir);
-  return bestPath;
-}
-
-function resolveExistingFile(filePath) {
-  if (typeof filePath !== "string" || !filePath.trim()) return null;
-  const trimmed = filePath.trim();
-  try {
-    return statSync(trimmed).isFile() ? trimmed : null;
-  } catch {
-    return null;
   }
+  return newest;
 }
 
-function resolveAntigravitySessionDb(data, options = {}) {
-  const rawTranscript = typeof data?.transcript_path === "string" ? data.transcript_path.trim() : "";
-  if (rawTranscript.endsWith(".db")) return resolveExistingFile(rawTranscript);
+function resolveAntigravitySessionDb(data, rawTranscript, options) {
+  if (rawTranscript.endsWith(".db")) return existingFile(rawTranscript)?.path ?? null;
   // A JSONL path rules out guessing by session_id, but an explicit conversation_id still identifies the DB.
   if (rawTranscript && !data?.conversation_id) return null;
   return findAntigravityDbPath(data?.conversation_id ?? data?.session_id, options);
 }
 
-function resolveJsonlSessionCacheState(data, options = {}) {
-  const rawTranscript = typeof data?.transcript_path === "string" ? data.transcript_path.trim() : "";
+function findSessionJsonl(data, rawTranscript, options) {
   if (rawTranscript) {
-    const existing = !rawTranscript.endsWith(".db") ? resolveExistingFile(rawTranscript) : null;
-    return existing ? (parseClaudeJsonlCacheState(existing) ?? parseCodexJsonlCacheState(existing)) : null;
+    const file = rawTranscript.endsWith(".db") ? null : existingFile(rawTranscript);
+    return file ? { ...file, parsers: [parseClaudeJsonl, parseCodexJsonl] } : null;
   }
 
   const safeId = sanitizeSessionId(data?.session_id);
@@ -679,13 +625,13 @@ function resolveJsonlSessionCacheState(data, options = {}) {
   const roots = options.roots ?? defaultRoots(options.homeDir, options.env);
 
   const claudeFile = findNewestMatchingFile(roots.claude, (name) => name === `${safeId}.jsonl`);
-  if (claudeFile) return parseClaudeJsonlCacheState(claudeFile);
+  if (claudeFile) return { ...claudeFile, parsers: [parseClaudeJsonl] };
 
   const codexFile = findNewestMatchingFile(
     roots.codex,
     (name) => name === `${safeId}.jsonl` || name.endsWith(`-${safeId}.jsonl`),
   );
-  return codexFile ? parseCodexJsonlCacheState(codexFile) : null;
+  return codexFile ? { ...codexFile, parsers: [parseCodexJsonl] } : null;
 }
 
 /** Look up exact session cost (including cache reads) for an Antigravity conversation `.db`. */
@@ -696,16 +642,15 @@ export function getAntigravitySessionCost(conversationId, options = {}) {
 
 /** Resolve prompt-cache activity timestamp and TTL tier from the active session's local transcript or DB. */
 export function resolveSessionCacheState(data, options = {}) {
-  const dbPath = resolveAntigravitySessionDb(data, options);
-  if (dbPath) {
-    const parsed = parseAntigravityDb(dbPath, null, { ...options, includeCost: false, includeTimestamps: true });
-    return parsed?.lastActivityMs != null ? { lastActivityMs: parsed.lastActivityMs, ttlSeconds: null } : null;
-  }
-  return resolveJsonlSessionCacheState(data, options);
+  return resolveLocalSessionData(data, { ...options, includeCosts: false, includeCacheState: true }).cacheState;
 }
 
 /** Aggregate today's total USD cost across Antigravity, Claude Code, and Codex. */
 export function getTodayTotalCost(options = {}) {
+  return dailyCost(options, null);
+}
+
+function dailyCost(options, active) {
   const bounds = getLocalDayBounds(options.now ?? new Date());
   const roots = options.roots ?? defaultRoots(options.homeDir, options.env);
   let totalUsd = 0;
@@ -734,19 +679,15 @@ export function getTodayTotalCost(options = {}) {
     }
   }
 
-  const seenClaudeIds = new Set();
-  for (const dir of roots.claude ?? []) {
-    for (const file of collectJsonlFilesModifiedSince(dir, bounds.start)) {
-      foundAnySource = true;
-      totalUsd += parseClaudeJsonlCost(file, bounds, seenClaudeIds, options);
-    }
-  }
-
-  const seenCodexKeys = new Set();
-  for (const dir of roots.codex ?? []) {
-    for (const file of collectJsonlFilesModifiedSince(dir, bounds.start)) {
-      foundAnySource = true;
-      totalUsd += parseCodexJsonlCost(file, bounds, seenCodexKeys, options);
+  for (const [dirs, parse] of [[roots.claude, parseClaudeJsonl], [roots.codex, parseCodexJsonl]]) {
+    const seen = new Set();
+    for (const dir of dirs ?? []) {
+      for (const file of matchingFiles(dir, (name) => name.endsWith(".jsonl"))) {
+        if (file.stat.mtimeMs >= bounds.start) {
+          foundAnySource = true;
+          totalUsd += parse(dailyTranscript(file, active), bounds, seen, options)?.costUsd ?? 0;
+        }
+      }
     }
   }
 
@@ -761,9 +702,11 @@ export function resolveLocalSessionData(data, options = {}) {
 
   let sessionCostUsd = null;
   let cacheState = null;
+  let active = null;
 
   if (needSessionCost || includeCacheState) {
-    const dbPath = resolveAntigravitySessionDb(data, options);
+    const rawTranscript = typeof data?.transcript_path === "string" ? data.transcript_path.trim() : "";
+    const dbPath = resolveAntigravitySessionDb(data, rawTranscript, options);
     if (dbPath) {
       const parsed = parseAntigravityDb(dbPath, null, {
         ...options,
@@ -775,10 +718,14 @@ export function resolveLocalSessionData(data, options = {}) {
         cacheState = { lastActivityMs: parsed.lastActivityMs, ttlSeconds: null };
       }
     } else if (includeCacheState) {
-      cacheState = resolveJsonlSessionCacheState(data, options);
+      active = findSessionJsonl(data, rawTranscript, options);
+      if (active) {
+        active.transcript = readJsonl(active.path);
+        cacheState = jsonlCacheState(active.transcript, ...active.parsers);
+      }
     }
   }
 
-  const todayCostUsd = includeCosts ? getTodayTotalCost(options) : null;
+  const todayCostUsd = includeCosts ? dailyCost(options, active) : null;
   return { sessionCostUsd, todayCostUsd, cacheState };
 }
