@@ -3,7 +3,8 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { calculateUsageCost } from "./pricing.mjs";
-import { cacheWriteTokens, nonNegativeNum, resolveCacheTierTtl } from "./statusline.mjs";
+import { shareDailyCosts, sumDailyCosts } from "./daily-spend.mjs";
+import { cacheWriteTokens, nonNegativeNum, resolveCacheTierTtl, resolveSessionCost, sessionStartDay } from "./statusline.mjs";
 
 const require = createRequire(import.meta.url);
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
@@ -666,14 +667,23 @@ export function resolveSessionCacheState(data, options = {}) {
 
 /** Aggregate today's total USD cost across Antigravity, Claude Code, and Codex. */
 export function getTodayTotalCost(options = {}) {
-  return dailyCost(options, null);
+  return sumDailyCosts(dailyCosts(options, null));
 }
 
-function dailyCost(options, active) {
+// Rollout filenames include a timestamp before the session ID. Keep the same key
+// before the log exists, after it appears and when it moves to archived_sessions.
+function costKey(path) {
+  return basename(path).replace(/^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-/, "");
+}
+
+function dailyCosts(options, active) {
   const bounds = getLocalDayBounds(options.now ?? new Date());
   const roots = options.roots ?? defaultRoots(options.homeDir, options.env);
-  let totalUsd = 0;
-  let foundAnySource = false;
+  const costs = new Map();
+  function add(path, usd) {
+    const key = costKey(path);
+    costs.set(key, (costs.get(key) ?? 0) + usd);
+  }
 
   for (const dir of roots.antigravity ?? []) {
     let files;
@@ -691,10 +701,7 @@ function dailyCost(options, active) {
         continue;
       }
       const cost = parseAntigravityDbCost(dbPath, bounds, options);
-      if (cost !== null) {
-        foundAnySource = true;
-        totalUsd += cost;
-      }
+      if (cost !== null) add(dbPath, cost);
     }
   }
 
@@ -703,14 +710,13 @@ function dailyCost(options, active) {
     for (const dir of dirs ?? []) {
       for (const file of matchingFiles(dir, (name) => name.endsWith(".jsonl"))) {
         if (file.stat.mtimeMs >= bounds.start) {
-          foundAnySource = true;
-          totalUsd += parse(dailyTranscript(file, active), bounds, seen, options)?.costUsd ?? 0;
+          add(file.path, parse(dailyTranscript(file, active), bounds, seen, options)?.costUsd ?? 0);
         }
       }
     }
   }
 
-  return foundAnySource ? totalUsd : null;
+  return costs;
 }
 
 /** Resolve local costs and/or active session prompt-cache state, reusing a single Antigravity DB read when possible. */
@@ -723,11 +729,13 @@ export function resolveLocalSessionData(data, options = {}) {
   let sessionStartMs = null;
   let cacheState = null;
   let active = null;
+  let sessionKey = null;
 
   if (includeCosts || includeCacheState) {
     const rawTranscript = typeof data?.transcript_path === "string" ? data.transcript_path.trim() : "";
     const dbPath = resolveAntigravitySessionDb(data, rawTranscript, options);
     if (dbPath) {
+      sessionKey = costKey(dbPath);
       const parsed = parseAntigravityDb(dbPath, null, {
         ...options,
         includeCost: needSessionCost,
@@ -740,6 +748,10 @@ export function resolveLocalSessionData(data, options = {}) {
       }
     } else {
       active = findSessionJsonl(data, rawTranscript, options);
+      const id = sanitizeSessionId(data?.conversation_id ?? data?.session_id);
+      const path = active?.path || rawTranscript;
+      if (path) sessionKey = costKey(path);
+      else if (id) sessionKey = id + (data.conversation_id ? ".db" : ".jsonl");
       if (active) {
         active.transcript = readJsonl(active.path);
         if (includeCosts) sessionStartMs = jsonlSessionStartMs(active.transcript);
@@ -748,6 +760,26 @@ export function resolveLocalSessionData(data, options = {}) {
     }
   }
 
-  const todayCostUsd = includeCosts ? dailyCost(options, active) : null;
-  return { sessionCostUsd, todayCostUsd, cacheState, ...(includeCosts && { sessionStartMs }) };
+  if (!includeCosts) return { sessionCostUsd, todayCostUsd: null, cacheState };
+  const costs = dailyCosts(options, active);
+  return { sessionCostUsd, todayCostUsd: sumDailyCosts(costs), cacheState, sessionStartMs, sessionKey, costs };
+}
+
+/** Reconcile live session costs with the same day's logs across CLI processes. */
+export async function resolveSharedSessionData(data, options = {}) {
+  const now = Number(options.now ?? Date.now());
+  const local = resolveLocalSessionData(data, { ...options, now });
+  if (!local.costs) return local;
+
+  const { costs, sessionKey } = local;
+  const { start } = getLocalDayBounds(now);
+  const day = sessionStartDay(data, local, now);
+  const liveUsd = sessionKey && day === "today"
+    ? resolveSessionCost(data, { ...options, sessionCostUsd: local.sessionCostUsd })
+    : null;
+  if (liveUsd !== null) local.sessionCostUsd = liveUsd;
+  local.todayCostUsd = await shareDailyCosts(costs, {
+    start, sessionKey, liveUsd, overnight: day === "earlier",
+  }, options);
+  return local;
 }

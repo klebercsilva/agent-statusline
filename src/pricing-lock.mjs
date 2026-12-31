@@ -64,7 +64,7 @@ export async function acquireCacheLock(cachePath) {
       }
 
       const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new Error("Timed out waiting for the pricing cache lock");
+      if (remaining <= 0) throw new Error("Timed out waiting for the cache lock");
       await delay(Math.min(remaining, backoff * (0.5 + Math.random() / 2)));
     }
   } catch (err) {

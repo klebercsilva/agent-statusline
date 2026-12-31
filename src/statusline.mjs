@@ -110,12 +110,13 @@ function parseTimestampMs(value) {
 
 const parseEpochMs = (value) => (value instanceof Date ? nonNegativeNum(value.getTime()) : nonNegativeNum(value));
 
-function sessionStartedToday(data, options, nowMs) {
+export function sessionStartDay(data, options, nowMs) {
   const durationMs = nonNegativeNum(data.cost?.total_duration_ms);
-  const startMs = parseTimestampMs(data.session_started_at ?? data.session_start_time ?? data.session?.started_at)
+  const start = parseTimestampMs(data.session_started_at ?? data.session_start_time ?? data.session?.started_at)
     ?? parseEpochMs(options.sessionStartMs)
     ?? (durationMs === null ? null : nowMs - durationMs);
-  return startMs !== null && startMs >= new Date(nowMs).setHours(0, 0, 0, 0) && startMs <= nowMs;
+  if (start === null || start > nowMs) return "unknown";
+  return start >= new Date(nowMs).setHours(0, 0, 0, 0) ? "today" : "earlier";
 }
 
 function extractModelId(data) {
@@ -296,6 +297,18 @@ export function isSubscriptionSession(data, options = {}) {
   return true;
 }
 
+export function resolveSessionCost(data, options = {}) {
+  const usd = nonNegativeNum(data.cost?.total_usd ?? data.cost?.total_cost_usd) ?? nonNegativeNum(options.sessionCostUsd);
+  const cw = data.context_window;
+  if (usd !== null || !cw) return usd;
+  return calculateUsageCost(extractModelId(data), {
+    inputTokens: cw.total_input_tokens ?? 0,
+    outputTokens: cw.total_output_tokens ?? 0,
+    cacheWriteTokens: cw.total_cache_creation_input_tokens ?? 0,
+    cacheReadTokens: cw.total_cache_read_input_tokens ?? 0,
+  }, options);
+}
+
 export function renderStatusline(data, options = {}) {
   if (!data || typeof data !== "object") return "";
   const noColor = Boolean(options.noColor);
@@ -303,8 +316,7 @@ export function renderStatusline(data, options = {}) {
   const parts = [];
   const rawModelId = data.model?.id;
   const modelName = typeof data.model === "string" ? data.model : data.model?.display_name || rawModelId || null;
-  const pricingModel = rawModelId && !/^MODEL_PLACEHOLDER_/i.test(rawModelId) ? rawModelId : modelName;
-  const isGemini = /gemini/i.test(pricingModel) || /gemini/i.test(modelName);
+  const isGemini = /gemini/i.test(extractModelId(data)) || /gemini/i.test(modelName);
 
   if (modelName) parts.push(paint(ANSI.cyan, `Model: ${modelName}`, noColor));
 
@@ -324,18 +336,10 @@ export function renderStatusline(data, options = {}) {
   const totalOut = cw?.total_output_tokens ?? 0;
   if (cw) parts.push(paint(ANSI.magenta, `Total: ${formatTokens(totalIn + totalOut)}`, noColor));
 
-  let usd = nonNegativeNum(data.cost?.total_usd ?? data.cost?.total_cost_usd) ?? nonNegativeNum(options.sessionCostUsd);
-  if (usd === null && cw) {
-    usd = calculateUsageCost(pricingModel, {
-      inputTokens: totalIn,
-      outputTokens: totalOut,
-      cacheWriteTokens: cw.total_cache_creation_input_tokens ?? 0,
-      cacheReadTokens: cw.total_cache_read_input_tokens ?? 0,
-    }, options);
-  }
+  const usd = resolveSessionCost(data, options);
   let todayUsd = nonNegativeNum(options.todayCostUsd);
   // The live session can be ahead of the logs. Never carry yesterday's spend into today.
-  if (todayUsd !== null && usd !== null && todayUsd < usd && sessionStartedToday(data, options, nowMs)) {
+  if (todayUsd !== null && usd !== null && todayUsd < usd && sessionStartDay(data, options, nowMs) === "today") {
     todayUsd = usd;
   }
 

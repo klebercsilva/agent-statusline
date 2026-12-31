@@ -185,7 +185,7 @@ export function stripLiteLLMData(raw) {
   return Object.fromEntries([...merged.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 
-function writeJsonAtomic(filePath, value) {
+export function writeJsonAtomic(filePath, value) {
   const tmpPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     writeFileSync(tmpPath, `${JSON.stringify(value)}\n`, { encoding: "utf8", mode: 0o600 });

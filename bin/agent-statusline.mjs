@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPricingCache, refreshPricingCache, shouldRefreshPricingCache } from "../src/pricing.mjs";
 import { isCacheTtlDisabled, isSubscriptionSession, isTruthyEnv, renderStatusline } from "../src/statusline.mjs";
-import { resolveLocalSessionData } from "../src/usage.mjs";
+import { resolveSharedSessionData } from "../src/usage.mjs";
 
 const SELF_BIN = fileURLToPath(import.meta.url);
 const arg = process.argv[2];
@@ -67,7 +67,7 @@ async function main() {
 
   const isSubscription = isSubscriptionSession(data, { env: process.env });
   const now = Date.now();
-  const localData = resolveLocalSessionData(data, {
+  const localData = await resolveSharedSessionData(data, {
     now,
     env: process.env,
     includeCosts: !isTruthyEnv(process.env.AGENT_STATUSLINE_NO_LOCAL_COSTS),

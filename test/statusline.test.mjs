@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +37,7 @@ import {
   parseCodexJsonlCacheState,
   parseCodexJsonlCost,
   resolveLocalSessionData,
+  resolveSharedSessionData,
   resolveSessionCacheState,
 } from "../src/usage.mjs";
 
@@ -1045,21 +1046,124 @@ test("the active Codex log uses separate time windows for cache activity and dai
   }
 });
 
-function cliFor(home) {
-  writeSampleCache(home);
-  const baseEnv = {
+function cliEnv(home) {
+  return {
     HOME: home,
     TZ: process.env.TZ,
     XDG_CACHE_HOME: join(home, ".cache"),
     NO_COLOR: "1",
     AGENT_STATUSLINE_NO_PRICING_REFRESH: "1",
   };
+}
+
+function cliFor(home) {
+  writeSampleCache(home);
+  const baseEnv = cliEnv(home);
   return (payload, env = {}, args = []) => execFileSync(process.execPath, [BIN, ...args], {
     input: typeof payload === "string" ? payload : JSON.stringify(payload),
     env: { ...baseEnv, ...env },
     encoding: "utf8",
   });
 }
+
+test("sessions share live increases without double counting logs, retries or late reports", (t) => {
+  const home = tempDir(t);
+  const run = cliFor(home);
+  const dir = join(home, ".claude", "projects", "demo");
+  const timestamp = new Date().toISOString();
+  const log = (id, tokens) => writeJsonl(join(dir, id + ".jsonl"), [claudeTurn(timestamp, id, { input_tokens: tokens })]);
+  log("early", 10_000);
+  log("late", 10_000);
+  const early = { session_id: "early", cost: { total_cost_usd: 0.20 } };
+  const late = { transcript_path: join(dir, "late.jsonl"), cost: { total_cost_usd: 0.04 } };
+  assert.equal(run(early).trim(), "Cost: $0.20 ($0.23 today)");
+  assert.equal(run(late).trim(), "Cost: $0.04 ($0.24 today)");
+  assert.equal(run(early).trim(), "Cost: $0.20 ($0.24 today)");
+  assert.equal(run({ ...early, cost: { total_cost_usd: 0.23 } }).trim(), "Cost: $0.23 ($0.27 today)");
+  log("early", 70_000);
+  assert.equal(run(early).trim(), "Cost: $0.20 ($0.27 today)");
+  assert.equal(run({ session_id: "new" }).trim(), "Cost: $0.27 today");
+  log("late", 20_000);
+  assert.equal(run(late).trim(), "Cost: $0.04 ($0.29 today)");
+  assert.equal(run(late, { AGENT_STATUSLINE_NO_LOCAL_COSTS: "1" }).trim(), "Cost: $0.04");
+  const record = readFileSync(join(home, ".cache", "agent-statusline", "daily-spend.json"), "utf8");
+  assert.doesNotMatch(record, /early|late|demo/);
+});
+
+test("concurrent CLI writers preserve every session and only count the highest report for each", async (t) => {
+  const home = tempDir(t);
+  const run = cliFor(home);
+  const session_started_at = new Date().toISOString();
+  const publish = (session_id, total_usd) => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [BIN], {
+      env: cliEnv(home),
+    }, (err, stdout) => err ? reject(err) : resolve(stdout));
+    child.stdin.end(JSON.stringify({ session_id, session_started_at, cost: { total_usd } }));
+  });
+  const lines = await Promise.all([publish("a", 0.2), publish("b", 0.04), publish("a", 0.23), publish("c", 0.11)]);
+  for (const line of lines) assert.match(line, /today/);
+  assert.equal(run({}).trim(), "Cost: $0.38 today");
+  // A log appearing after a live report contributes only its excess.
+  writeJsonl(join(home, ".claude", "projects", "demo", "a.jsonl"),
+    [claudeTurn(session_started_at, "a", { input_tokens: 80_000 })]);
+  assert.equal(run({}).trim(), "Cost: $0.39 today");
+});
+
+test("Codex and Antigravity share a total with Claude as logs arrive", { skip: !DatabaseSync }, async (t) => {
+  const homeDir = tempDir(t);
+  const now = new Date();
+  const timestamp = now.toISOString();
+  const options = { homeDir, now, pricingMap: SAMPLE_PRICING_MAP };
+  const total = async (data) => (await resolveSharedSessionData(data, options)).todayCostUsd.toFixed(2);
+  writeJsonl(join(homeDir, ".claude", "projects", "demo", "claude.jsonl"), [
+    claudeTurn(timestamp, "first", { input_tokens: 10_000 }),
+  ]);
+  const codex = { session_id: "demo", session_started_at: timestamp, cost: { total_usd: 0.5 } };
+  assert.equal(await total(codex), "0.53");
+  writeJsonl(join(homeDir, ".codex", "sessions", "rollout-2026-01-02T09-15-30-demo.jsonl"), [
+    codexContext(timestamp), codexCount(timestamp, codexUsage, 210_000),
+  ]);
+  createAntigravityDb(join(homeDir, ".gemini", "antigravity-cli", "conversations", "agy.db"), [
+    { model: "gemini-4-neon", inputTokens: 10_000, outputTokens: 0, createdAt: timestamp },
+  ]);
+  assert.equal(await total({ conversation_id: "agy", cost: { total_usd: 0.1 } }), "0.63");
+  assert.equal(await total(codex), "0.63");
+  assert.equal(await total({ session_id: "claude" }), "0.63");
+});
+
+test("midnight resets shared spend and a late refresh cannot overwrite the next day", async (t) => {
+  const homeDir = tempDir(t);
+  const midnight = getLocalDayBounds().start;
+  const before = midnight - 1000;
+  const options = { homeDir, pricingMap: SAMPLE_PRICING_MAP };
+  const daily = async (now, data) => (await resolveSharedSessionData(data, { ...options, now })).todayCostUsd;
+  const old = { session_id: "old", session_started_at: before, cost: { total_usd: 12 } };
+  assert.equal(await daily(before, old), 12);
+  writeJsonl(join(homeDir, ".claude", "projects", "demo", "old.jsonl"), [
+    claudeTurn(new Date(before).toISOString(), "old", { input_tokens: 100_000 }),
+    claudeTurn(new Date(midnight).toISOString(), "new", { input_tokens: 10_000 }),
+  ]);
+  assert.equal(await daily(midnight, old), 0.03);
+  const fresh = { session_id: "fresh", session_started_at: midnight, cost: { total_usd: 0.17 } };
+  assert.equal((await daily(midnight, fresh)).toFixed(2), "0.20");
+  await daily(before, old);
+  assert.equal((await daily(midnight, {})).toFixed(2), "0.20");
+});
+
+test("disabled, corrupt and unwritable shared caches keep the CLI usable", (t) => {
+  const home = tempDir(t);
+  const run = cliFor(home);
+  const path = join(home, ".cache", "agent-statusline", "daily-spend.json");
+  const data = { session_id: "active", session_started_at: new Date().toISOString(), cost: { total_usd: 0.2 } };
+  assert.equal(run(data, { AGENT_STATUSLINE_NO_LOCAL_COSTS: "1" }).trim(), "Cost: $0.20");
+  assert.equal(existsSync(path), false);
+  writeFileSync(path, "{broken");
+  assert.equal(run(data).trim(), "Cost: $0.20 ($0.20 today)");
+  assert.equal(run({}).trim(), "Cost: $0.20 today");
+  const badDir = join(home, "file");
+  writeFileSync(badDir, "");
+  assert.equal(run(data, { XDG_CACHE_HOME: badDir }).trim(), "Cost: $0.20 ($0.20 today)");
+});
 
 test("CLI uses the first Claude turn, not recent activity, for the daily minimum", (t) => {
   const home = tempDir(t);
