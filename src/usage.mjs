@@ -174,7 +174,7 @@ function extractAntigravityModel(chatFields) {
   return placeholder ?? "";
 }
 
-function extractAntigravityTimestampMs(chatFields, rootFields, getStepMap, fallbackMs) {
+function extractAntigravityTimestampMs(chatFields, rootFields, getStepMap) {
   const startMeta = firstField(chatFields, 9)?.bytes;
   if (startMeta) {
     const ts = fieldTimestampMs(firstField(parseProtoFields(startMeta), 4));
@@ -193,7 +193,7 @@ function extractAntigravityTimestampMs(chatFields, rootFields, getStepMap, fallb
       if (ts !== null) return ts;
     }
   }
-  return fallbackMs;
+  return null;
 }
 
 function dbLatestMtimeMs(dbPath) {
@@ -214,7 +214,7 @@ function loadAntigravityStepMap(db) {
   }
 }
 
-/** Parse an Antigravity `.db` file and return USD cost and latest generation timestamp (filtered by `bounds` when provided). */
+/** Return the session start and the cost and latest generation within the requested bounds. */
 export function parseAntigravityDb(dbPath, bounds = null, options = {}) {
   const DatabaseSync = loadDatabaseSync();
   if (!DatabaseSync) return null;
@@ -226,13 +226,12 @@ export function parseAntigravityDb(dbPath, bounds = null, options = {}) {
     const fallbackMs = needTimestamps ? dbLatestMtimeMs(dbPath) : null;
     db = new DatabaseSync(dbPath, { readOnly: true });
     const rows = db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx").all();
-    if (!rows.length) return { costUsd: 0, lastActivityMs: null };
-
     let stepMap;
     const getStepMap = () => (stepMap === undefined ? (stepMap = loadAntigravityStepMap(db)) : stepMap);
     const seenIds = new Set();
     let totalUsd = 0;
     let lastActivityMs = null;
+    let sessionStartMs = null;
 
     for (const row of rows) {
       const rootFields = parseProtoFields(toBytes(row.data));
@@ -255,7 +254,10 @@ export function parseAntigravityDb(dbPath, bounds = null, options = {}) {
       seenIds.add(respId);
 
       if (needTimestamps) {
-        const tsMs = extractAntigravityTimestampMs(chatFields, rootFields, getStepMap, fallbackMs);
+        const recordedMs = extractAntigravityTimestampMs(chatFields, rootFields, getStepMap);
+        // File modification time can estimate recent activity, but can't date the start.
+        if (recordedMs !== null) sessionStartMs = Math.min(sessionStartMs ?? recordedMs, recordedMs);
+        const tsMs = recordedMs ?? fallbackMs;
         if (bounds && !isWithinBounds(tsMs, bounds)) continue;
         if (tsMs !== null) lastActivityMs = lastActivityMs === null ? tsMs : Math.max(lastActivityMs, tsMs);
       }
@@ -271,7 +273,7 @@ export function parseAntigravityDb(dbPath, bounds = null, options = {}) {
       }
     }
 
-    return { costUsd: totalUsd, lastActivityMs };
+    return { costUsd: totalUsd, lastActivityMs, sessionStartMs };
   } catch {
     return null;
   } finally {
@@ -320,6 +322,23 @@ function readJsonl(filePath) {
   } catch {
     return null;
   }
+}
+
+function jsonlSessionStartMs(transcript) {
+  // Include the first user turn or session metadata, even before any usage is logged.
+  for (const line of transcript?.lines ?? []) {
+    if (!line.includes('"timestamp"')) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const startedAt = entry?.type === "session_meta" ? entry.payload?.timestamp : null;
+    const tsMs = Date.parse(startedAt ?? entry?.timestamp ?? "");
+    if (Number.isFinite(tsMs)) return tsMs;
+  }
+  return null;
 }
 
 function dailyTranscript({ path, stat }, active) {
@@ -701,31 +720,34 @@ export function resolveLocalSessionData(data, options = {}) {
   const needSessionCost = includeCosts && nonNegativeNum(data?.cost?.total_usd ?? data?.cost?.total_cost_usd) === null;
 
   let sessionCostUsd = null;
+  let sessionStartMs = null;
   let cacheState = null;
   let active = null;
 
-  if (needSessionCost || includeCacheState) {
+  if (includeCosts || includeCacheState) {
     const rawTranscript = typeof data?.transcript_path === "string" ? data.transcript_path.trim() : "";
     const dbPath = resolveAntigravitySessionDb(data, rawTranscript, options);
     if (dbPath) {
       const parsed = parseAntigravityDb(dbPath, null, {
         ...options,
         includeCost: needSessionCost,
-        includeTimestamps: includeCacheState,
+        includeTimestamps: true,
       });
+      sessionStartMs = parsed?.sessionStartMs ?? null;
       if (needSessionCost) sessionCostUsd = parsed?.costUsd ?? null;
       if (includeCacheState && parsed?.lastActivityMs != null) {
         cacheState = { lastActivityMs: parsed.lastActivityMs, ttlSeconds: null };
       }
-    } else if (includeCacheState) {
+    } else {
       active = findSessionJsonl(data, rawTranscript, options);
       if (active) {
         active.transcript = readJsonl(active.path);
-        cacheState = jsonlCacheState(active.transcript, ...active.parsers);
+        if (includeCosts) sessionStartMs = jsonlSessionStartMs(active.transcript);
+        if (includeCacheState) cacheState = jsonlCacheState(active.transcript, ...active.parsers);
       }
     }
   }
 
   const todayCostUsd = includeCosts ? dailyCost(options, active) : null;
-  return { sessionCostUsd, todayCostUsd, cacheState };
+  return { sessionCostUsd, todayCostUsd, cacheState, ...(includeCosts && { sessionStartMs }) };
 }

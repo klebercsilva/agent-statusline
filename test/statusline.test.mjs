@@ -447,7 +447,25 @@ test("reported and local session costs skip price lookup, including a reported z
   assert.match(renderStatusline({ ...data, cost: { total_usd: 0 } }, options), /Cost: \$0\.00$/);
 });
 
-test("keeps the local daily total separate from lifetime session cost, including after midnight", () => {
+test("only sessions starting since local midnight set a minimum for the displayed daily total", () => {
+  const now = new Date(2026, 2, 8, 12);
+  const midnight = getLocalDayBounds(now).start;
+  const render = (data, todayCostUsd = 0.19) => renderStatusline(data, { noColor: true, now, todayCostUsd });
+  const cost = { total_cost_usd: 0.20 };
+  const today = { cost, session_started_at: new Date(midnight).toISOString() };
+  assert.equal(render(today), "Cost: $0.20 ($0.20 today)");
+  assert.equal(render(today, 0), "Cost: $0.20 ($0.20 today)");
+  assert.equal(render(today, 0.45), "Cost: $0.20 ($0.45 today)");
+  assert.equal(render(today, null), "Cost: $0.20");
+  for (const start of [midnight - 1, now.getTime() + 1000, "invalid"]) {
+    assert.equal(render({ cost, session_started_at: start }), "Cost: $0.20 ($0.19 today)");
+  }
+  const elapsed = now.getTime() - midnight;
+  assert.equal(render({ cost: { ...cost, total_duration_ms: elapsed } }), "Cost: $0.20 ($0.20 today)");
+  assert.equal(render({ cost: { ...cost, total_duration_ms: elapsed + 1 } }), "Cost: $0.20 ($0.19 today)");
+});
+
+test("keeps the logged daily total when the session start is unknown", () => {
   const payload = {
     model: { display_name: "Claude Opus 5.5" },
     context_window: { total_input_tokens: 1000, total_output_tokens: 500, current_usage: null },
@@ -1031,6 +1049,7 @@ function cliFor(home) {
   writeSampleCache(home);
   const baseEnv = {
     HOME: home,
+    TZ: process.env.TZ,
     XDG_CACHE_HOME: join(home, ".cache"),
     NO_COLOR: "1",
     AGENT_STATUSLINE_NO_PRICING_REFRESH: "1",
@@ -1041,6 +1060,53 @@ function cliFor(home) {
     encoding: "utf8",
   });
 }
+
+test("CLI uses the first Claude turn, not recent activity, for the daily minimum", (t) => {
+  const home = tempDir(t);
+  const run = cliFor(home);
+  const transcript_path = join(home, ".claude", "projects", "demo", "active.jsonl");
+  const { start } = getLocalDayBounds();
+  const turn = claudeTurn(new Date(start).toISOString(), "msg", { input_tokens: 63_000 });
+  const payload = { transcript_path, cost: { total_cost_usd: 0.20 } };
+  writeJsonl(transcript_path, [turn]);
+  assert.equal(run(payload).trim(), "Cost: $0.20 ($0.20 today)");
+  assert.match(run({ ...payload, is_subscription: false }), /^Cost: \$0\.20 \(\$0\.20 today\) \| Cache:/);
+  assert.equal(run(payload, { AGENT_STATUSLINE_NO_LOCAL_COSTS: "1" }).trim(), "Cost: $0.20");
+  writeJsonl(transcript_path, [{ type: "user", timestamp: new Date(start - 1).toISOString() }, turn]);
+  assert.equal(run(payload).trim(), "Cost: $0.20 ($0.19 today)");
+});
+
+test("Codex session metadata dates the minimum even when the session cost is estimated", (t) => {
+  const homeDir = tempDir(t);
+  const path = join(homeDir, ".codex", "sessions", "rollout-active.jsonl");
+  const now = new Date();
+  const { start } = getLocalDayBounds(now);
+  const data = { session_id: "active", model: "gpt-5.4", context_window: { total_input_tokens: 100_000 } };
+  const options = { homeDir, now, noColor: true, pricingMap: SAMPLE_PRICING_MAP };
+  for (const [timestamp, expected] of [[start, "0.25"], [start - 1, "0.00"]]) {
+    writeJsonl(path, [{ type: "session_meta", timestamp: now.toISOString(), payload: { timestamp: new Date(timestamp).toISOString() } }]);
+    const local = resolveLocalSessionData(data, options);
+    assert.equal(local.todayCostUsd, 0);
+    assert.ok(renderStatusline(data, { ...options, ...local }).endsWith(`Cost: $0.25 ($${expected} today)`));
+  }
+});
+
+test("Antigravity uses recorded session timestamps and never the DB modification time for the minimum", { skip: !DatabaseSync }, (t) => {
+  const homeDir = tempDir(t);
+  const now = new Date();
+  const { start } = getLocalDayBounds(now);
+  const data = { conversation_id: "active", cost: { total_usd: 0.20 } };
+  const options = { homeDir, now, noColor: true, pricingMap: SAMPLE_PRICING_MAP };
+  const row = { model: "gemini-4-neon", inputTokens: 63_000, outputTokens: 0 };
+  for (const [timestamp, expected] of [[start, "0.20"], [start - 1, "0.19"], [null, "0.19"]]) {
+    const dir = join(homeDir, String(timestamp));
+    const rows = [{ ...row, createdAt: timestamp && new Date(timestamp).toISOString() }];
+    if (timestamp === start - 1) rows.push({ ...row, createdAt: now.toISOString() });
+    createAntigravityDb(join(dir, "active.db"), rows);
+    const local = resolveLocalSessionData(data, { ...options, roots: { antigravity: [dir] } });
+    assert.equal(renderStatusline(data, { ...options, ...local }), `Cost: $0.20 ($${expected} today)`);
+  }
+});
 
 test("CLI supports flags, renders stdin and ignores empty or malformed input", (t) => {
   const run = cliFor(tempDir(t));

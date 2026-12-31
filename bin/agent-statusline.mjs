@@ -66,13 +66,16 @@ async function main() {
   }
 
   const isSubscription = isSubscriptionSession(data, { env: process.env });
+  const now = Date.now();
   const localData = resolveLocalSessionData(data, {
+    now,
     env: process.env,
     includeCosts: !isTruthyEnv(process.env.AGENT_STATUSLINE_NO_LOCAL_COSTS),
     includeCacheState: !isSubscription && !isCacheTtlDisabled(process.env),
   });
 
   const line = renderStatusline(data, {
+    now,
     noColor: Boolean(process.env.NO_COLOR),
     env: process.env,
     isSubscription,
