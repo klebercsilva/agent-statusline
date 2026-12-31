@@ -61,44 +61,47 @@ const VERSION_CONTINUATION_RE = /^\d{1,2}(?:$|[-.])/;
 const DISTINCT_VARIANT_RE =
   /(?:^|-)(?:mini|nano|lite|micro|small|large|pro|max|ultra|plus|turbo|flash|opus|sonnet|haiku|codex|live)(?:$|-)/;
 
+const fixedRates = (input, output, cacheWrite, cacheRead) =>
+  Object.freeze({ in: input, out: output, cacheWrite, cacheRead });
+
 // Offline & internal-codename fallback rules evaluated only when the LiteLLM cache misses.
 const FALLBACK_RULES = Object.freeze([
   // Gemini 4
-  [/gemini[- ]?4[- ]?(?:carbon|argon)|\b(?:carbon|argon)\b/i, Object.freeze({ in: 4.0, out: 20.0, cacheWrite: 4.0, cacheRead: 0.2 })],
-  [/gemini[- ]?4[- ]?neon|\bneon\b/i, Object.freeze({ in: 3.0, out: 15.0, cacheWrite: 3.0, cacheRead: 0.15 })],
-  [/gemini[- ]?4[- ]?hydrogen|\bhydrogen\b/i, Object.freeze({ in: 1.5, out: 7.5, cacheWrite: 1.5, cacheRead: 0.075 })],
-  [/gemini[- ]?4[- ]?live/i, Object.freeze({ in: 0.75, out: 4.5, cacheWrite: 0.75, cacheRead: 0.075 })],
+  [/gemini[- ]?4[- ]?(?:carbon|argon)|\b(?:carbon|argon)\b/i, fixedRates(4.0, 20.0, 4.0, 0.2)],
+  [/gemini[- ]?4[- ]?neon|\bneon\b/i, fixedRates(3.0, 15.0, 3.0, 0.15)],
+  [/gemini[- ]?4[- ]?hydrogen|\bhydrogen\b/i, fixedRates(1.5, 7.5, 1.5, 0.075)],
+  [/gemini[- ]?4[- ]?live/i, fixedRates(0.75, 4.5, 0.75, 0.075)],
 
   // Gemini 3.x & 2.5
-  [/gemini[- ]?3\.8[- ]?flash/i, Object.freeze({ in: 0.75, out: 3.75, cacheWrite: 0.75, cacheRead: 0.075 })],
-  [/gemini[- ]?3\.5[- ]?flash/i, Object.freeze({ in: 1.5, out: 9.0, cacheWrite: 1.5, cacheRead: 0.15 })],
-  [/gemini[- ]?3\.1[- ]?flash[- ]?lite/i, Object.freeze({ in: 0.25, out: 1.5, cacheWrite: 0.25, cacheRead: 0.025 })],
-  [/gemini[- ]?3(?:\.\d+)?[- ]?flash/i, Object.freeze({ in: 0.5, out: 3.0, cacheWrite: 0.5, cacheRead: 0.05 })],
-  [/gemini[- ]?3(?:\.\d+)?[- ]?pro/i, Object.freeze({ in: 2.0, out: 12.0, cacheWrite: 2.0, cacheRead: 0.2 })],
-  [/gemini[- ]?2\.5[- ]?pro/i, Object.freeze({ in: 1.25, out: 10.0, cacheWrite: 1.25, cacheRead: 0.125 })],
-  [/gemini[- ]?2\.5[- ]?flash/i, Object.freeze({ in: 0.3, out: 2.5, cacheWrite: 0.3, cacheRead: 0.03 })],
+  [/gemini[- ]?3\.8[- ]?flash/i, fixedRates(0.75, 3.75, 0.75, 0.075)],
+  [/gemini[- ]?3\.5[- ]?flash/i, fixedRates(1.5, 9.0, 1.5, 0.15)],
+  [/gemini[- ]?3\.1[- ]?flash[- ]?lite/i, fixedRates(0.25, 1.5, 0.25, 0.025)],
+  [/gemini[- ]?3(?:\.\d+)?[- ]?flash/i, fixedRates(0.5, 3.0, 0.5, 0.05)],
+  [/gemini[- ]?3(?:\.\d+)?[- ]?pro/i, fixedRates(2.0, 12.0, 2.0, 0.2)],
+  [/gemini[- ]?2\.5[- ]?pro/i, fixedRates(1.25, 10.0, 1.25, 0.125)],
+  [/gemini[- ]?2\.5[- ]?flash/i, fixedRates(0.3, 2.5, 0.3, 0.03)],
 
   // Claude 5.5 & 4.x
-  [/opus[- ]?5[-.]5|5[-.]5[- ]?opus/i, Object.freeze({ in: 4.0, out: 20.0, cacheWrite: 5.0, cacheRead: 0.2 })],
-  [/sonnet[- ]?5[-.]5|5[-.]5[- ]?sonnet/i, Object.freeze({ in: 2.0, out: 10.0, cacheWrite: 2.5, cacheRead: 0.1 })],
-  [/haiku[- ]?5[-.]5|5[-.]5[- ]?haiku/i, Object.freeze({ in: 0.1, out: 0.5, cacheWrite: 0.125, cacheRead: 0.01 })],
-  [/opus/i, Object.freeze({ in: 5.0, out: 25.0, cacheWrite: 6.25, cacheRead: 0.5 })],
-  [/sonnet/i, Object.freeze({ in: 3.0, out: 15.0, cacheWrite: 3.75, cacheRead: 0.3 })],
-  [/haiku/i, Object.freeze({ in: 1.0, out: 5.0, cacheWrite: 1.25, cacheRead: 0.1 })],
+  [/opus[- ]?5[-.]5|5[-.]5[- ]?opus/i, fixedRates(4.0, 20.0, 5.0, 0.2)],
+  [/sonnet[- ]?5[-.]5|5[-.]5[- ]?sonnet/i, fixedRates(2.0, 10.0, 2.5, 0.1)],
+  [/haiku[- ]?5[-.]5|5[-.]5[- ]?haiku/i, fixedRates(0.1, 0.5, 0.125, 0.01)],
+  [/opus/i, fixedRates(5.0, 25.0, 6.25, 0.5)],
+  [/sonnet/i, fixedRates(3.0, 15.0, 3.75, 0.3)],
+  [/haiku/i, fixedRates(1.0, 5.0, 1.25, 0.1)],
 
   // OpenAI / Codex
-  [/gpt[- ]?5\.6[- ]?luna/i, Object.freeze({ in: 0.2, out: 1.2, cacheWrite: 0.25, cacheRead: 0.02 })],
-  [/gpt[- ]?5\.6[- ]?terra/i, Object.freeze({ in: 2.0, out: 12.0, cacheWrite: 2.5, cacheRead: 0.2 })],
-  [/gpt[- ]?5\.5/i, Object.freeze({ in: 5.0, out: 30.0, cacheWrite: 5.0, cacheRead: 0.5 })],
-  [/gpt[- ]?5\.4[- ]?mini/i, Object.freeze({ in: 0.75, out: 4.5, cacheWrite: 0.75, cacheRead: 0.075 })],
-  [/gpt[- ]?5\.4[- ]?nano/i, Object.freeze({ in: 0.2, out: 1.25, cacheWrite: 0.2, cacheRead: 0.02 })],
-  [/gpt[- ]?5\.4/i, Object.freeze({ in: 2.5, out: 15.0, cacheWrite: 2.5, cacheRead: 0.25 })],
-  [/gpt[- ]?5\.3[- ]?codex/i, Object.freeze({ in: 1.75, out: 14.0, cacheWrite: 1.75, cacheRead: 0.175 })],
-  [/\b(?:flash|lite|mini|nano)\b/i, Object.freeze({ in: 0.5, out: 3.0, cacheWrite: 0.5, cacheRead: 0.05 })],
-  [/codex|gpt|(?:^|\/)o[134](?:\b|-)/i, Object.freeze({ in: 2.5, out: 15.0, cacheWrite: 2.5, cacheRead: 0.25 })],
+  [/gpt[- ]?5\.6[- ]?luna/i, fixedRates(0.2, 1.2, 0.25, 0.02)],
+  [/gpt[- ]?5\.6[- ]?terra/i, fixedRates(2.0, 12.0, 2.5, 0.2)],
+  [/gpt[- ]?5\.5/i, fixedRates(5.0, 30.0, 5.0, 0.5)],
+  [/gpt[- ]?5\.4[- ]?mini/i, fixedRates(0.75, 4.5, 0.75, 0.075)],
+  [/gpt[- ]?5\.4[- ]?nano/i, fixedRates(0.2, 1.25, 0.2, 0.02)],
+  [/gpt[- ]?5\.4/i, fixedRates(2.5, 15.0, 2.5, 0.25)],
+  [/gpt[- ]?5\.3[- ]?codex/i, fixedRates(1.75, 14.0, 1.75, 0.175)],
+  [/\b(?:flash|lite|mini|nano)\b/i, fixedRates(0.5, 3.0, 0.5, 0.05)],
+  [/codex|gpt|(?:^|\/)o[134](?:\b|-)/i, fixedRates(2.5, 15.0, 2.5, 0.25)],
 ]);
 
-const DEFAULT_RATES = Object.freeze({ in: 2.0, out: 12.0, cacheWrite: 2.0, cacheRead: 0.2 });
+const DEFAULT_RATES = fixedRates(2.0, 12.0, 2.0, 0.2);
 
 const roundRate = (usdPerMillion) => Math.round(usdPerMillion * 1e6) / 1e6;
 const safeTokens = (n) => (Number.isFinite(n) && n > 0 ? n : 0);

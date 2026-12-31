@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { acquireCacheLock } from "../src/pricing-lock.mjs";
-import { readPricingCache, refreshPricingCache } from "../src/pricing.mjs";
+import { clearMemoizedCache, modelRates, readPricingCache, refreshPricingCache } from "../src/pricing.mjs";
 
 async function withCache(run) {
   const root = mkdtempSync(join(tmpdir(), "pricing-refresh-"));
@@ -18,6 +18,7 @@ async function withCache(run) {
       refresh: (now, fetch) => refreshPricingCache({ cachePath, now, fetch }),
     });
   } finally {
+    clearMemoizedCache();
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -27,6 +28,119 @@ const prices = (input, etag) => ({
   ok: true,
   headers: new Headers(etag ? { etag } : {}),
   json: async () => ({ model: { input_cost_per_token: input / 1e6, output_cost_per_token: 1e-5 } }),
+});
+
+test("overlapping refreshes keep newer prices when an older fetch fails or returns stale data", async () => {
+  await withCache(async ({ read, refresh }) => {
+    const response = (price) => prices(price, `"v${price}"`);
+
+    const startPending = (now) => {
+      let finish;
+      const pending = new Promise((resolve) => {
+        finish = resolve;
+      });
+      return { result: refresh(now, () => pending), finish };
+    };
+
+    for (const [i, lateResponse] of [{ status: 503 }, { status: 304 }, response(1)].entries()) {
+      const older = startPending(2 * i + 1);
+      const newer = await refresh(2 * i + 2, () => response(10 + i));
+      assert.equal(newer.status, "updated");
+      const saved = read();
+      older.finish(lateResponse);
+      await older.result;
+      assert.deepEqual(read(), saved);
+    }
+
+    // A newer failure only advances the cooldown. The pending success is still useful.
+    const pending = startPending(7);
+    await refresh(8, () => ({ status: 503 }));
+    pending.finish(response(20));
+    assert.equal((await pending.result).status, "updated");
+    const cache = read();
+    assert.equal(cache.checkedAt, 8);
+    assert.equal(cache.validatedAt, 7);
+    assert.equal(cache.updatedAt, 7);
+    assert.equal(cache.models.model[0], 20);
+  });
+});
+
+test("refreshPricingCache handles offline failure cooldowns, ETag 304, and rate updates", async () => {
+  await withCache(async ({ cachePath, read, refresh }) => {
+    clearMemoizedCache();
+    let seenIfNoneMatch = null;
+    const rawV1 = {
+      "gemini/gemini-4-neon": { mode: "chat", input_cost_per_token: 3e-6, output_cost_per_token: 15e-6, cache_read_input_token_cost: 1.5e-7 },
+      "text-embedding-3-small": { mode: "embedding", input_cost_per_token: 2e-8, output_cost_per_token: 0 },
+    };
+
+    // Initial offline failure records checkedAt cooldown stub without breaking fallback pricing
+    const r0 = await refresh(500, async () => {
+      throw new Error("offline");
+    });
+    assert.deepEqual(r0, { status: "error", count: 0 });
+    assert.deepEqual(read(), { etag: null, checkedAt: 500, updatedAt: null, models: {} });
+    assert.deepEqual(modelRates("Gemini 4 Carbon (High)", { cachePath }), { in: 4, out: 20, cacheWrite: 4, cacheRead: 0.2 });
+
+    // First successful fetch populates stripped cache
+    const r1 = await refresh(1000, async (_url, init) => {
+      seenIfNoneMatch = init?.headers?.["If-None-Match"] ?? null;
+      return { ok: true, status: 200, headers: new Headers({ etag: '"etag-1"' }), json: async () => rawV1 };
+    });
+    assert.equal(seenIfNoneMatch, null);
+    assert.deepEqual(r1, { status: "updated", count: 1 });
+    assert.deepEqual(read(), {
+      etag: '"etag-1"',
+      checkedAt: 1000,
+      validatedAt: 1000,
+      updatedAt: 1000,
+      models: { "gemini-4-neon": [3, 15, null, 0.15] },
+    });
+
+    // Subsequent check returns 304 Not Modified
+    const r2 = await refresh(2000, async (_url, init) => {
+      seenIfNoneMatch = init?.headers?.["If-None-Match"] ?? null;
+      return { ok: false, status: 304, headers: new Headers() };
+    });
+    assert.equal(seenIfNoneMatch, '"etag-1"');
+    assert.deepEqual(r2, { status: "unchanged", count: 1 });
+    assert.equal(read().checkedAt, 2000);
+    assert.equal(read().updatedAt, 1000);
+
+    // New ETag with only non-chat metadata changes does not bump updatedAt
+    const r3 = await refresh(3000, async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ etag: '"etag-2"' }),
+      json: async () => ({ ...rawV1, "new-embed": { mode: "embedding", input_cost_per_token: 1e-7, output_cost_per_token: 0 } }),
+    }));
+    assert.deepEqual(r3, { status: "unchanged", count: 1 });
+    assert.equal(read().updatedAt, 1000);
+
+    // Transient HTTP 503 preserves cached models/etag while advancing checkedAt cooldown
+    const rErr = await refresh(3500, async () => ({ ok: false, status: 503, headers: new Headers() }));
+    assert.deepEqual(rErr, { status: "error", code: 503, count: 0 });
+    assert.deepEqual(read(), {
+      etag: '"etag-2"',
+      checkedAt: 3500,
+      validatedAt: 3000,
+      updatedAt: 1000,
+      models: { "gemini-4-neon": [3, 15, null, 0.15] },
+    });
+
+    // Actual chat model price change updates cache and updatedAt
+    const r4 = await refresh(4000, async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ etag: '"etag-3"' }),
+      json: async () => ({
+        "gemini/gemini-4-neon": { mode: "chat", input_cost_per_token: 2.5e-6, output_cost_per_token: 12.5e-6, cache_read_input_token_cost: 1.25e-7 },
+      }),
+    }));
+    assert.deepEqual(r4, { status: "updated", count: 1 });
+    assert.equal(read().updatedAt, 4000);
+    assert.deepEqual(modelRates("Gemini 4 Neon (High)", { cachePath }), { in: 2.5, out: 12.5, cacheWrite: 2.5, cacheRead: 0.125 });
+  });
 });
 
 test("unchanged 200 and 304 confirmations supersede older pending price changes", async () => {
