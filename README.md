@@ -16,7 +16,9 @@ Fast, zero-dependency terminal statusline for CLI coding agents (`agy` / Antigra
 | `Weekly` | Bright Blue | Weekly quota bucket remaining % (subscription sessions only) |
 | `Cache` | Yellow (Red `< 20%` or `cold`) | Prompt cache TTL time remaining before cold cache — shown instead of `5h` / `Weekly` on non-subscription / API-key / LiteLLM proxy / metered sessions (5m default, auto-detects 1h ephemeral cache) |
 
-The session cost covers the entire conversation. The `today` total counts usage logged across all sessions since local midnight. If the current session started today, the status line shows at least its cost while logs catch up. For overnight sessions or sessions with an unknown start time, it shows the logged daily total unchanged.
+The session cost covers the entire conversation. The `today` total is shared across sessions and resets at local midnight. Each refresh reads today's logs and keeps the highest cost seen for each session. For sessions that started today, a live cost can fill in while the log catches up. For overnight sessions or sessions with an unknown start time, only today's logged usage counts. Idle windows pick up changes on their next refresh.
+
+The shared record lives in `~/.cache/agent-statusline/daily-spend.json` (or under `XDG_CACHE_HOME`). It stores the day, hashed session identifiers and amounts. Sessions need a common cache directory to share totals. If the cache is unavailable, the status line still calculates costs locally.
 
 ## Setup
 
@@ -66,7 +68,7 @@ Model rates are fetched automatically from LiteLLM's public `model_prices_and_co
 
 - Refresh manually: `agent-statusline --refresh-pricing`
 - Stay strictly offline: `AGENT_STATUSLINE_NO_PRICING_REFRESH=1`
-- Disable local daily log scanning: `AGENT_STATUSLINE_NO_LOCAL_COSTS=1`
+- Disable daily log scanning and shared spend tracking with `AGENT_STATUSLINE_NO_LOCAL_COSTS=1`
 - Override prompt cache TTL (API-cost sessions): `AGENT_STATUSLINE_CACHE_TTL=5m` (accepts seconds, `5m`, `1h`, or `0` / `off` to hide)
 
 ## Development & Tests
