@@ -110,6 +110,14 @@ function parseTimestampMs(value) {
 
 const parseEpochMs = (value) => (value instanceof Date ? nonNegativeNum(value.getTime()) : nonNegativeNum(value));
 
+function sessionStartedToday(data, options, nowMs) {
+  const durationMs = nonNegativeNum(data.cost?.total_duration_ms);
+  const startMs = parseTimestampMs(data.session_started_at ?? data.session_start_time ?? data.session?.started_at)
+    ?? parseEpochMs(options.sessionStartMs)
+    ?? (durationMs === null ? null : nowMs - durationMs);
+  return startMs !== null && startMs >= new Date(nowMs).setHours(0, 0, 0, 0) && startMs <= nowMs;
+}
+
 function extractModelId(data) {
   const model = data?.model;
   if (typeof model === "string") return model;
@@ -325,8 +333,11 @@ export function renderStatusline(data, options = {}) {
       cacheReadTokens: cw.total_cache_read_input_tokens ?? 0,
     }, options);
   }
-  // The session can span multiple local days, so its lifetime cost isn't a daily minimum.
-  const todayUsd = nonNegativeNum(options.todayCostUsd);
+  let todayUsd = nonNegativeNum(options.todayCostUsd);
+  // The live session can be ahead of the logs. Never carry yesterday's spend into today.
+  if (todayUsd !== null && usd !== null && todayUsd < usd && sessionStartedToday(data, options, nowMs)) {
+    todayUsd = usd;
+  }
 
   if (usd !== null && todayUsd !== null) {
     parts.push(paint(ANSI.green, `Cost: $${usd.toFixed(2)} ($${todayUsd.toFixed(2)} today)`, noColor));

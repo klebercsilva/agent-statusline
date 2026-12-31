@@ -16,7 +16,7 @@ Fast, zero-dependency terminal statusline for CLI coding agents (`agy` / Antigra
 | `Weekly` | Bright Blue | Weekly quota bucket remaining % (subscription sessions only) |
 | `Cache` | Yellow (Red `< 20%` or `cold`) | Prompt cache TTL time remaining before cold cache — shown instead of `5h` / `Weekly` on non-subscription / API-key / LiteLLM proxy / metered sessions (5m default, auto-detects 1h ephemeral cache) |
 
-The session cost covers the entire conversation. The `today` total counts usage logged since local midnight across all sessions, so it can be lower than the session cost after midnight or while the agent is still writing its logs.
+The session cost covers the entire conversation. The `today` total counts usage logged across all sessions since local midnight. If the current session started today, the status line shows at least its cost while logs catch up. For overnight sessions or sessions with an unknown start time, it shows the logged daily total unchanged.
 
 ## Setup
 
