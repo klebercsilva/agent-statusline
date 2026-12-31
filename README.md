@@ -71,7 +71,7 @@ Model rates are fetched automatically from LiteLLM's public `model_prices_and_co
 
 ## Development & Tests
 
-Requires Node.js >= 18. Zero external dependencies.
+Requires Node.js >= 18. Zero external dependencies. Antigravity database support requires a runtime with `node:sqlite` available. On older runtimes the suite still tests pricing, rendering, JSONL usage, and the CLI.
 
 ```bash
 npm test
